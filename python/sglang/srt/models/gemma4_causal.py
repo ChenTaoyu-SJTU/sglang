@@ -263,7 +263,7 @@ class Gemma4MoE(nn.Module):
             top_k=config.top_k_experts,
             quant_config=quant_config,
             prefix=add_prefix("experts", prefix),
-            activation="gelu",
+            activation=config.hidden_activation,
             reduce_results=True,
         )
 

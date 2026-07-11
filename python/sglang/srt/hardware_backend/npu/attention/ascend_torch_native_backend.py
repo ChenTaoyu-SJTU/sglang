@@ -158,21 +158,32 @@ class AscendTorchNativeAttnBackend:
             # req_to_token stores full pool indices. Translate before indexing.
             if full_to_swa_mapping is not None:
                 per_req_tokens = full_to_swa_mapping[per_req_tokens]
-            per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
-            per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
+            flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
+            per_req_key = flat_k_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            per_req_value = flat_v_cache[per_req_tokens].movedim(0, query.dim() - 2)
 
             if not (per_req_query.dtype == per_req_key.dtype == per_req_value.dtype):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
-            if logit_cap > 0:
+            sdpa_enable_gqa = enable_gqa
+            use_manual_attention = False
+            if enable_gqa and per_req_query.size(-3) != per_req_key.size(-3):
+                repeat = per_req_query.size(-3) // per_req_key.size(-3)
+                per_req_key = per_req_key.repeat_interleave(repeat, -3)
+                per_req_value = per_req_value.repeat_interleave(repeat, -3)
+                sdpa_enable_gqa = False
+                use_manual_attention = True
+
+            if logit_cap > 0 or use_manual_attention:
                 per_req_out_redundant = (
                     self.scaled_dot_product_attention_with_softcapping(
                         per_req_query_redundant.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
-                        enable_gqa=enable_gqa,
+                        enable_gqa=sdpa_enable_gqa,
                         scale=scaling,
                         is_causal=causal,
                         logit_cap=logit_cap,
@@ -187,7 +198,7 @@ class AscendTorchNativeAttnBackend:
                         per_req_query_redundant.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
-                        enable_gqa=enable_gqa,
+                        enable_gqa=sdpa_enable_gqa,
                         scale=scaling,
                         is_causal=causal,
                     )
@@ -279,21 +290,32 @@ class AscendTorchNativeAttnBackend:
             # req_to_token stores full pool indices. Translate before indexing.
             if full_to_swa_mapping is not None:
                 per_req_tokens = full_to_swa_mapping[per_req_tokens]
-            per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
-            per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
+            flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
+            per_req_key = flat_k_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            per_req_value = flat_v_cache[per_req_tokens].movedim(0, query.dim() - 2)
 
             if not (per_req_query.dtype == per_req_key.dtype == per_req_value.dtype):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
-            if logit_cap > 0:
+            sdpa_enable_gqa = enable_gqa
+            use_manual_attention = False
+            if enable_gqa and per_req_query.size(-3) != per_req_key.size(-3):
+                repeat = per_req_query.size(-3) // per_req_key.size(-3)
+                per_req_key = per_req_key.repeat_interleave(repeat, -3)
+                per_req_value = per_req_value.repeat_interleave(repeat, -3)
+                sdpa_enable_gqa = False
+                use_manual_attention = True
+
+            if logit_cap > 0 or use_manual_attention:
                 per_req_out = (
                     self.scaled_dot_product_attention_with_softcapping(
                         per_req_query.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
-                        enable_gqa=enable_gqa,
+                        enable_gqa=sdpa_enable_gqa,
                         scale=scaling,
                         is_causal=causal,
                         logit_cap=logit_cap,
@@ -308,7 +330,7 @@ class AscendTorchNativeAttnBackend:
                         per_req_query.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
-                        enable_gqa=enable_gqa,
+                        enable_gqa=sdpa_enable_gqa,
                         scale=scaling,
                         is_causal=causal,
                     )

@@ -1817,20 +1817,47 @@ class AscendAttnBackend(AttentionBackend):
                 .tolist()
             )
 
-        attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            query,
-            k_cache.view(-1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim),
-            v_cache.view(-1, self.page_size, layer.tp_v_head_num * layer.v_head_dim),
-            block_table=self.forward_metadata.block_tables,
-            block_size=self.page_size,
-            num_heads=layer.tp_q_head_num,
-            num_key_value_heads=layer.tp_k_head_num,
-            input_layout="TND",
-            atten_mask=None,
-            scale=layer.scaling,
-            actual_seq_lengths=actual_seq_lengths,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-        )
+        if layer.qk_head_dim > 192:
+            attn_output = q.new_empty(
+                (query.shape[0], layer.tp_q_head_num, layer.v_head_dim)
+            )
+            use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
+            causal = layer.attn_type != AttentionType.ENCODER_ONLY
+            attn_output = self.native_attn.run_sdpa_forward_extend(
+                query,
+                attn_output,
+                k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                forward_batch.extend_prefix_lens,
+                forward_batch.extend_seq_lens,
+                scaling=layer.scaling,
+                enable_gqa=use_gqa,
+                causal=causal,
+                sliding_window_size=layer.sliding_window_size,
+                full_to_swa_mapping=(
+                    self.full_to_swa_index_mapping
+                    if self._is_swa_layer(layer)
+                    else None
+                ),
+            )
+        else:
+            attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                query,
+                k_cache.view(-1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim),
+                v_cache.view(-1, self.page_size, layer.tp_v_head_num * layer.v_head_dim),
+                block_table=self.forward_metadata.block_tables,
+                block_size=self.page_size,
+                num_heads=layer.tp_q_head_num,
+                num_key_value_heads=layer.tp_k_head_num,
+                input_layout="TND",
+                atten_mask=None,
+                scale=layer.scaling,
+                actual_seq_lengths=actual_seq_lengths,
+                actual_seq_lengths_kv=actual_seq_lengths_kv,
+            )
         attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
         return attn_output

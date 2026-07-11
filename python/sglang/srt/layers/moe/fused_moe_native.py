@@ -39,6 +39,8 @@ def fused_moe_forward_native(
         x1 = F.silu(x1)
     elif moe_runner_config.activation == "gelu":
         x1 = F.gelu(x1)
+    elif moe_runner_config.activation == "gelu_pytorch_tanh":
+        x1 = F.gelu(x1, approximate="tanh")
     else:
         raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
     x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
@@ -74,7 +76,7 @@ def moe_forward_native(
 
     if moe_runner_config.activation == "silu":
         act = SiluAndMul()
-    elif moe_runner_config.activation == "gelu":
+    elif moe_runner_config.activation in ("gelu", "gelu_pytorch_tanh"):
         act = GeluAndMul()
     else:
         raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
