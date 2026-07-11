@@ -129,6 +129,84 @@ class AscendTorchNativeAttnBackend:
         )
         return output.view(-1, output.shape[-2], output.shape[-1])
 
+    def run_sdpa_forward_dllm_graph_manual(
+        self,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        block_size: int,
+        max_context_len: int,
+        scaling: float,
+        enable_gqa: bool,
+        causal: bool,
+        sliding_window_size: int,
+        full_to_swa_mapping: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Graph-safe fixed-capacity equivalent of eager manual attention."""
+        bs = seq_lens.shape[0]
+        query = query.view(bs, block_size, query.shape[-2], query.shape[-1])
+        flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
+        flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
+        key_positions = torch.arange(
+            max_context_len,
+            device=seq_lens.device,
+            dtype=seq_lens.dtype,
+        )
+        valid_positions = key_positions[None, :] < seq_lens[:, None]
+        if sliding_window_size is not None and sliding_window_size > -1:
+            lower_bound = torch.clamp(
+                seq_lens - block_size - sliding_window_size,
+                min=0,
+            )
+            valid_positions = valid_positions & (
+                key_positions[None, :] >= lower_bound[:, None]
+            )
+        token_indices = req_to_token[req_pool_indices, :max_context_len]
+        token_indices = torch.where(
+            valid_positions,
+            token_indices,
+            torch.zeros_like(token_indices),
+        ).clamp(min=0)
+        if full_to_swa_mapping is not None:
+            token_indices = full_to_swa_mapping[token_indices]
+            token_indices = torch.where(
+                valid_positions,
+                token_indices,
+                torch.zeros_like(token_indices),
+            )
+        token_indices = token_indices.clamp(
+            min=0,
+            max=flat_k_cache.shape[0] - 1,
+        )
+        key = flat_k_cache[token_indices]
+        value = flat_v_cache[token_indices]
+        mask = self._build_dllm_graph_attention_mask(
+            seq_lens=seq_lens,
+            block_size=block_size,
+            max_context_len=max_context_len,
+            sliding_window_size=sliding_window_size,
+            causal=causal,
+        )
+
+        query = query.permute(0, 2, 1, 3)
+        key = key.permute(0, 2, 1, 3)
+        value = value.permute(0, 2, 1, 3)
+        if enable_gqa and query.shape[1] != key.shape[1]:
+            repeat = query.shape[1] // key.shape[1]
+            key = key.repeat_interleave(repeat, dim=1)
+            value = value.repeat_interleave(repeat, dim=1)
+
+        attention_weight = torch.matmul(query, key.transpose(-2, -1)) * scaling
+        attention_weight = attention_weight.masked_fill(mask, float("-inf"))
+        attention_weight = torch.softmax(attention_weight, dim=-1)
+        output = torch.matmul(attention_weight, value)
+        output = output.permute(0, 2, 1, 3).contiguous()
+        return output.view(-1, output.shape[-2], output.shape[-1])
+
     def scaled_dot_product_attention_with_softcapping(
         self,
         query,

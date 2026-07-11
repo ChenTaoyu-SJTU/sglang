@@ -10,6 +10,8 @@ schedule + StableAndConfident stopping. Defaults follow the checkpoint's
 generation_config.json and may be overridden via --dllm-algorithm-config.
 """
 
+import os
+import time
 from typing import List, Tuple, Union
 
 import torch
@@ -42,6 +44,8 @@ class Gemma4Renoise(DllmAlgorithm):
         self.vocab_size = None
         self._base_seed = ac.get("seed", None)
         self._generator = None
+        self._step_timing_enabled = os.environ.get("SGLANG_DG_STEP_TIMING", "0") == "1"
+        self._timing_canvas_index = 0
 
     def _temperature(self, step: int) -> float:
         return self.t_min + (self.t_max - self.t_min) * (
@@ -125,9 +129,34 @@ class Gemma4Renoise(DllmAlgorithm):
         # Emit the greedy argmax (not the multinomial canvas), frozen per-item on stop.
         argmax = current.clone()
 
+        timing_enabled = self._step_timing_enabled
+        if timing_enabled:
+            device_module = torch.get_device_module(device)
+            tp_rank = get_tp_group().rank_in_group
+            self._timing_canvas_index += 1
+            canvas_index = self._timing_canvas_index
+            model_forward_ms_values = []
+            sampler_ms_values = []
+            total_step_ms_values = []
+            graph_first_steps = 0
+            graph_steady_steps = 0
+            eager_steps = 0
+
         for step in reversed(range(1, self.max_denoising_steps + 1)):
+            if timing_enabled:
+                device_module.synchronize()
+                total_step_started_at = time.perf_counter()
+                model_forward_started_at = total_step_started_at
+                uses_self_conditioning = self_cond is not None
             forward_batch.dllm_self_conditioning_logits = self_cond
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            if timing_enabled:
+                device_module.synchronize()
+                model_forward_finished_at = time.perf_counter()
+                model_forward_ms = (
+                    model_forward_finished_at - model_forward_started_at
+                ) * 1000.0
+                sampler_started_at = model_forward_finished_at
 
             logits = (out.logits_output.full_logits / self._temperature(step)).view(
                 bs, L, -1
@@ -155,8 +184,62 @@ class Gemma4Renoise(DllmAlgorithm):
                 ).reshape(bs * L, -1)
 
             done |= self._stop(history, argmax, token_entropy) & (~done)
-            if bool(done.all()):
+            should_stop = bool(done.all())
+            if timing_enabled:
+                device_module.synchronize()
+                step_finished_at = time.perf_counter()
+                sampler_ms = (step_finished_at - sampler_started_at) * 1000.0
+                total_step_ms = (step_finished_at - total_step_started_at) * 1000.0
+                diffusion_step = self.max_denoising_steps - step + 1
+                model_forward_ms_values.append(model_forward_ms)
+                sampler_ms_values.append(sampler_ms)
+                total_step_ms_values.append(total_step_ms)
+                if out.can_run_graph:
+                    if uses_self_conditioning:
+                        graph_steady_steps += 1
+                    else:
+                        graph_first_steps += 1
+                else:
+                    eager_steps += 1
+                if tp_rank == 0:
+                    print(
+                        "[DG_STEP_TIMING] "
+                        f"canvas={canvas_index} diffusion_step={diffusion_step} "
+                        f"schedule_step={step} batch_size={bs} "
+                        f"graph_mode={int(out.can_run_graph)} "
+                        f"graph_variant={'steady' if uses_self_conditioning else 'first'} "
+                        f"model_forward_ms={model_forward_ms:.3f} "
+                        f"sampler_ms={sampler_ms:.3f} "
+                        f"total_step_ms={total_step_ms:.3f}",
+                        flush=True,
+                    )
+            if should_stop:
                 break
+
+        if timing_enabled and tp_rank == 0:
+            sorted_total_ms = sorted(total_step_ms_values)
+            count = len(sorted_total_ms)
+            middle = count // 2
+            median_ms = (
+                sorted_total_ms[middle]
+                if count % 2
+                else (sorted_total_ms[middle - 1] + sorted_total_ms[middle]) / 2.0
+            )
+            p90_index = max(0, (9 * count + 9) // 10 - 1)
+            print(
+                "[DG_CANVAS_TIMING] "
+                f"canvas={canvas_index} diffusion_steps={count} "
+                f"model_forward_mean_ms={sum(model_forward_ms_values) / count:.3f} "
+                f"sampler_mean_ms={sum(sampler_ms_values) / count:.3f} "
+                f"total_step_mean_ms={sum(total_step_ms_values) / count:.3f} "
+                f"total_step_median_ms={median_ms:.3f} "
+                f"total_step_p90_ms={sorted_total_ms[p90_index]:.3f} "
+                f"total_canvas_diffusion_ms={sum(total_step_ms_values):.3f} "
+                f"graph_first_steps={graph_first_steps} "
+                f"graph_steady_steps={graph_steady_steps} "
+                f"eager_steps={eager_steps}",
+                flush=True,
+            )
 
         # One D2H copy for the whole batch, so the scheduler's per-request
         # tolist() reads host memory.

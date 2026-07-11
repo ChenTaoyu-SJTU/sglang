@@ -316,6 +316,16 @@ class AscendAttnBackend(AttentionBackend):
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.graph_mode = False
+        self.force_dllm_pfa_eager = get_bool_env_var(
+            "SGLANG_DG_FORCE_PFA_EAGER", "False"
+        )
+        self.compare_dllm_pfa_native = get_bool_env_var(
+            "SGLANG_DG_COMPARE_PFA_NATIVE", "False"
+        )
+        self.compare_dllm_manual_native = get_bool_env_var(
+            "SGLANG_DG_COMPARE_MANUAL_NATIVE", "False"
+        )
+        self._dllm_compared_layers = set()
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         self.enable_torch_compile = model_runner.server_args.enable_torch_compile
         self.speculative_num_draft_tokens = (
@@ -375,6 +385,14 @@ class AscendAttnBackend(AttentionBackend):
     @staticmethod
     def _supports_dllm_graph_attention(dllm_config: Optional[DllmConfig]) -> bool:
         return dllm_config is not None and dllm_config.algorithm == "Gemma4Renoise"
+
+    def _eager_dllm_graph_context_fits(self, forward_batch: ForwardBatch) -> bool:
+        if forward_batch.seq_lens_cpu is None:
+            return False
+        return (
+            int(forward_batch.seq_lens_cpu.max().item())
+            <= self.dllm_graph_max_context_len
+        )
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -1832,12 +1850,66 @@ class AscendAttnBackend(AttentionBackend):
         if layer.qk_head_dim > 192:
             use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
             causal = layer.attn_type != AttentionType.ENCODER_ONLY
+
+            def _run_native_attention():
+                output = q.new_empty(
+                    (query.shape[0], layer.tp_q_head_num, layer.v_head_dim)
+                )
+                return self.native_attn.run_sdpa_forward_extend(
+                    query,
+                    output,
+                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    self.req_to_token_pool.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens,
+                    forward_batch.extend_prefix_lens,
+                    forward_batch.extend_seq_lens,
+                    scaling=layer.scaling,
+                    enable_gqa=use_gqa,
+                    causal=causal,
+                    sliding_window_size=layer.sliding_window_size,
+                    full_to_swa_mapping=(
+                        self.full_to_swa_index_mapping
+                        if self._is_swa_layer(layer)
+                        else None
+                    ),
+                )
+
+            compare_pfa_this_layer = (
+                self.use_dllm_graph_attention
+                and self.compare_dllm_pfa_native
+                and not self.graph_mode
+                and self._eager_dllm_graph_context_fits(forward_batch)
+                and forward_batch.dllm_is_encoder is False
+                and layer.layer_id not in self._dllm_compared_layers
+            )
+            compare_manual_this_layer = (
+                self.use_dllm_graph_attention
+                and self.compare_dllm_manual_native
+                and not self.graph_mode
+                and self._eager_dllm_graph_context_fits(forward_batch)
+                and forward_batch.dllm_is_encoder is False
+                and layer.layer_id not in self._dllm_compared_layers
+            )
+            compare_this_layer = compare_pfa_this_layer or compare_manual_this_layer
             if (
                 self.use_dllm_graph_attention
-                and self.graph_mode
-                and forward_batch.dllm_is_encoder is False
-            ):
-                attn_output = self.native_attn.run_sdpa_forward_dllm_graph(
+                and (
+                    self.graph_mode
+                    or (
+                        self._eager_dllm_graph_context_fits(forward_batch)
+                        and (self.force_dllm_pfa_eager or compare_this_layer)
+                    )
+                )
+            ) and forward_batch.dllm_is_encoder is False:
+                graph_attention_fn = (
+                    self.native_attn.run_sdpa_forward_dllm_graph_manual
+                    if compare_manual_this_layer
+                    else self.native_attn.run_sdpa_forward_dllm_graph
+                )
+                candidate_name = "manual" if compare_manual_this_layer else "pfa"
+                candidate_output = graph_attention_fn(
                     query,
                     k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
                     v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
@@ -1856,30 +1928,34 @@ class AscendAttnBackend(AttentionBackend):
                         else None
                     ),
                 )
+                if compare_this_layer:
+                    native_output = _run_native_attention()
+                    candidate_float = candidate_output.float()
+                    native_float = native_output.float()
+                    diff = (candidate_float - native_float).abs()
+                    cosine = torch.nn.functional.cosine_similarity(
+                        candidate_float.flatten(),
+                        native_float.flatten(),
+                        dim=0,
+                    )
+                    torch.npu.synchronize()
+                    print(
+                        "[DG_ATTN_COMPARE] "
+                        f"candidate={candidate_name} layer={layer.layer_id} "
+                        f"head_dim={layer.qk_head_dim} "
+                        f"sliding_window={layer.sliding_window_size} "
+                        f"causal={causal} max_abs={diff.max().item():.6f} "
+                        f"mean_abs={diff.mean().item():.6f} "
+                        f"native_mean_abs={native_float.abs().mean().item():.6f} "
+                        f"cosine={cosine.item():.8f}",
+                        flush=True,
+                    )
+                    self._dllm_compared_layers.add(layer.layer_id)
+                    attn_output = native_output
+                else:
+                    attn_output = candidate_output
             else:
-                attn_output = q.new_empty(
-                    (query.shape[0], layer.tp_q_head_num, layer.v_head_dim)
-                )
-                attn_output = self.native_attn.run_sdpa_forward_extend(
-                    query,
-                    attn_output,
-                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
-                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-                    self.req_to_token_pool.req_to_token,
-                    forward_batch.req_pool_indices,
-                    forward_batch.seq_lens,
-                    forward_batch.extend_prefix_lens,
-                    forward_batch.extend_seq_lens,
-                    scaling=layer.scaling,
-                    enable_gqa=use_gqa,
-                    causal=causal,
-                    sliding_window_size=layer.sliding_window_size,
-                    full_to_swa_mapping=(
-                        self.full_to_swa_index_mapping
-                        if self._is_swa_layer(layer)
-                        else None
-                    ),
-                )
+                attn_output = _run_native_attention()
         else:
             attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
                 query,
