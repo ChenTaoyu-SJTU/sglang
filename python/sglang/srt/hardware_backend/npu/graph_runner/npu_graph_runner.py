@@ -232,10 +232,23 @@ class NPUGraphRunner(DecodeCudaGraphRunner):
                 self.buffers.mrope_positions[:, : self.raw_num_token].copy_(
                     forward_batch.mrope_positions
                 )
+            self._copy_dllm_self_conditioning(
+                forward_batch,
+                bs=self.bs,
+                num_tokens=self.raw_num_token,
+            )
+            self._replay_graph_key = self._make_runtime_graph_key(
+                forward_batch,
+                bs=self.bs,
+            )
 
-        graph_key = self._make_graph_key(self.bs)
+        graph_key = self._replay_graph_key
 
-        if not (
+        if self.use_dllm_self_conditioning_graphs:
+            # Graph-safe large-head dLLM attention reads the static device
+            # seq_lens buffer directly; it has no CPU attr for NPUGraph.update.
+            output = self.backend.replay(graph_key, forward_batch)
+        elif not (
             is_deepseek_dsa(self.model_runner.model_config.hf_config)
             or is_deepseek_v4(self.model_runner.model_config.hf_config)
         ):

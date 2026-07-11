@@ -11,6 +11,124 @@ class AscendTorchNativeAttnBackend:
     def __init__(self):
         pass
 
+    @staticmethod
+    def _build_dllm_graph_attention_mask(
+        *,
+        seq_lens: torch.Tensor,
+        block_size: int,
+        max_context_len: int,
+        sliding_window_size: int,
+        causal: bool,
+    ) -> torch.Tensor:
+        """Build a fixed-shape mask matching eager dLLM native attention."""
+        device = seq_lens.device
+        key_positions = torch.arange(
+            max_context_len, device=device, dtype=seq_lens.dtype
+        )
+        if causal:
+            query_offsets = torch.arange(
+                block_size, device=device, dtype=seq_lens.dtype
+            )
+            query_positions = seq_lens[:, None] - block_size + query_offsets[None, :]
+            mask = key_positions[None, None, :] > query_positions[:, :, None]
+        else:
+            # DiffusionGemma canvas attention is bidirectional: every canvas
+            # query can see the complete current canvas, but not the padded tail.
+            mask = key_positions[None, None, :] >= seq_lens[:, None, None]
+            mask = mask.expand(-1, block_size, -1)
+
+        if sliding_window_size is not None and sliding_window_size > -1:
+            prefix_lens = seq_lens - block_size
+            lower_bound = torch.clamp(
+                prefix_lens - sliding_window_size,
+                min=0,
+            )
+            mask = mask | (key_positions[None, None, :] < lower_bound[:, None, None])
+        return mask[:, None, :, :].contiguous()
+
+    def run_sdpa_forward_dllm_graph(
+        self,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        block_size: int,
+        max_context_len: int,
+        scaling: float,
+        enable_gqa: bool,
+        causal: bool,
+        sliding_window_size: int,
+        full_to_swa_mapping: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Graph-safe large-head dLLM attention using fixed-capacity BSND PFA."""
+        import torch_npu
+
+        bs = seq_lens.shape[0]
+        query = query.view(bs, block_size, query.shape[-2], query.shape[-1])
+        flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
+        flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
+        key_positions = torch.arange(
+            max_context_len,
+            device=seq_lens.device,
+            dtype=seq_lens.dtype,
+        )
+        valid_positions = key_positions[None, :] < seq_lens[:, None]
+        if sliding_window_size is not None and sliding_window_size > -1:
+            lower_bound = torch.clamp(
+                seq_lens - block_size - sliding_window_size,
+                min=0,
+            )
+            valid_positions = valid_positions & (
+                key_positions[None, :] >= lower_bound[:, None]
+            )
+        token_indices = req_to_token[req_pool_indices, :max_context_len]
+        token_indices = torch.where(
+            valid_positions,
+            token_indices,
+            torch.zeros_like(token_indices),
+        ).clamp(min=0)
+        if full_to_swa_mapping is not None:
+            token_indices = full_to_swa_mapping[token_indices]
+            token_indices = torch.where(
+                valid_positions,
+                token_indices,
+                torch.zeros_like(token_indices),
+            )
+        token_indices = token_indices.clamp(
+            min=0,
+            max=flat_k_cache.shape[0] - 1,
+        )
+        key = flat_k_cache[token_indices].contiguous()
+        value = flat_v_cache[token_indices].contiguous()
+        mask = self._build_dllm_graph_attention_mask(
+            seq_lens=seq_lens,
+            block_size=block_size,
+            max_context_len=max_context_len,
+            sliding_window_size=sliding_window_size,
+            causal=causal,
+        )
+
+        output = torch_npu.npu_prompt_flash_attention(
+            query.contiguous(),
+            key,
+            value,
+            atten_mask=mask,
+            num_heads=query.shape[-2],
+            num_key_value_heads=(key.shape[-2] if enable_gqa else 0),
+            input_layout="BSND",
+            scale_value=scaling,
+            # DiffusionGemma denoises a whole canvas bidirectionally. PFA's
+            # sparse_mode=0 defaults next_tokens to zero, which otherwise
+            # imposes an implicit causal window despite the full mask above.
+            pre_tokens=max_context_len,
+            next_tokens=max_context_len,
+            sparse_mode=0,
+        )
+        return output.view(-1, output.shape[-2], output.shape[-1])
+
     def scaled_dot_product_attention_with_softcapping(
         self,
         query,

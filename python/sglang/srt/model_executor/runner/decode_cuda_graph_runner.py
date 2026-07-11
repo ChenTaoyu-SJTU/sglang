@@ -55,6 +55,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.utils.cp_utils import is_mla_prefill_cp_enabled
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
+    GraphSlot,
     build_decode_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import (
@@ -215,6 +216,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
         self.is_dllm = self.dllm_config is not None
+        self.use_dllm_self_conditioning_graphs = (
+            self.dllm_config is not None
+            and self.dllm_config.algorithm == "Gemma4Renoise"
+        )
+        self.dllm_graph_max_context_len = (
+            self.dllm_config.get_aclgraph_context_len(
+                model_runner.model_config.context_len
+            )
+            if self.use_dllm_self_conditioning_graphs
+            else None
+        )
         self.attn_backend = attn_backend or model_runner.attn_backend
         self.speculative_num_steps = (
             model_runner.server_args.speculative_num_steps
@@ -343,6 +355,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             dp_size=self.dp_size,
             source=self.buffers,
         )
+        if self.use_dllm_self_conditioning_graphs:
+            self._register_dllm_self_conditioning_buffer()
 
         # --- backend ---------------------------------------------------
         self.backend = resolve_decode_backend(self)
@@ -379,11 +393,51 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _cache_loc_dtype(self):
         return torch.int64
 
-    def _make_graph_key(self, bs, stream_idx=None, variant_label=None):
+    def _register_dllm_self_conditioning_buffer(self):
+        """Allocate the stable FP32 input used by the steady denoising graph."""
+        vocab_size = self.model_runner.model_config.vocab_size
+        buffer = torch.zeros(
+            (self.max_num_token, vocab_size),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.buffer_registry.register_slot(
+            GraphSlot(
+                name="dllm_self_conditioning_logits",
+                shape_fn=lambda _max_bs, max_tokens: (max_tokens, vocab_size),
+                dtype=torch.float32,
+                axis="tokens",
+            ),
+            bind=buffer,
+        )
+
+    def _copy_dllm_self_conditioning(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        bs: int,
+        num_tokens: int,
+    ) -> None:
+        if (
+            self.use_dllm_self_conditioning_graphs
+            and forward_batch.dllm_self_conditioning_logits is not None
+        ):
+            self.buffer_registry.get_slot("dllm_self_conditioning_logits").slice_for(
+                bs, num_tokens
+            ).copy_(forward_batch.dllm_self_conditioning_logits)
+
+    def _make_graph_key(
+        self,
+        bs,
+        stream_idx=None,
+        variant_label=None,
+        dllm_self_conditioning=None,
+    ):
         return ShapeKey(
             size=bs,
             stream_idx=stream_idx,
             variant_label=variant_label,
+            dllm_self_conditioning=dllm_self_conditioning,
         )
 
     def _resolve_lora_variant(self, forward_batch: ForwardBatch):
@@ -395,7 +449,42 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return "lora"
         return "nolora"
 
+    def _resolve_dllm_self_conditioning(self, forward_batch: ForwardBatch):
+        if not self.use_dllm_self_conditioning_graphs:
+            return None
+        return forward_batch.dllm_self_conditioning_logits is not None
+
+    def _dllm_graph_context_fits(self, forward_batch: ForwardBatch) -> bool:
+        if not self.use_dllm_self_conditioning_graphs:
+            return True
+        if forward_batch.seq_lens_cpu is None:
+            return False
+        return (
+            int(forward_batch.seq_lens_cpu.max().item())
+            <= self.dllm_graph_max_context_len
+        )
+
+    def _make_runtime_graph_key(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        bs: int,
+        stream_idx: Optional[int] = None,
+    ) -> ShapeKey:
+        return self._make_graph_key(
+            bs,
+            stream_idx=stream_idx,
+            variant_label=self._resolve_lora_variant(forward_batch),
+            dllm_self_conditioning=self._resolve_dllm_self_conditioning(forward_batch),
+        )
+
     def can_run_graph(self, forward_batch: ForwardBatch):
+        # Encoder/prompt is variable-length eager extend. This runner captures
+        # only the fixed-size canvas decoder.
+        if self.is_dllm and forward_batch.dllm_is_encoder:
+            return False
+        if not self._dllm_graph_context_fits(forward_batch):
+            return False
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
             return False
@@ -410,9 +499,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
-        graph_key = cuda_graph_bs
-        if self.enable_pdmux:
-            graph_key = f"{get_current_stream_idx()}_{cuda_graph_bs}"
+        stream_idx = get_current_stream_idx() if self.enable_pdmux else None
+        graph_key = self._make_runtime_graph_key(
+            forward_batch,
+            bs=cuda_graph_bs,
+            stream_idx=stream_idx,
+        )
 
         is_bs_supported = (
             self.backend.can_run(forward_batch, graph_key)
@@ -504,6 +596,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self,
         size: int,
         stream_idx: Optional[int] = None,
+        dllm_self_conditioning: Optional[bool] = None,
     ):
         """Build the dummy decode ForwardBatch for capture at size (=bs),
         populate static input buffers, choose the active attn backend, and
@@ -640,6 +733,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             lora_ids=lora_ids,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            dllm_is_encoder=(False if self.use_dllm_self_conditioning_graphs else None),
+            dllm_self_conditioning_logits=(
+                _slot("dllm_self_conditioning_logits")
+                if self.use_dllm_self_conditioning_graphs and dllm_self_conditioning
+                else None
+            ),
         )
 
         # Trip the coordinator so the hisparse code path is captured into the
@@ -719,6 +818,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if getattr(self, "record_nolora_graph", False)
             else [(None, None)]
         )
+        dllm_variants = (
+            (True, False) if self.use_dllm_self_conditioning_graphs else (None,)
+        )
         for bs in capture_range:
             if get_tensor_model_parallel_rank() == 0:
                 avail_mem = get_available_gpu_memory(
@@ -732,13 +834,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
             for variant_label, _variant_has_lora in lora_variants:
                 _set_capture_lora_variant(variant_label)
-                with torch_compile_decoration.patch_model(
-                    self.model_runner.model,
-                    bs in self.compile_bs,
-                    num_tokens=bs * self.num_tokens_per_bs,
-                    tp_group=self.model_runner.tp_group,
-                ) as forward:
-                    self.capture_one_shape(bs, forward, stream_idx, variant_label)
+                for dllm_self_conditioning in dllm_variants:
+                    with torch_compile_decoration.patch_model(
+                        self.model_runner.model,
+                        bs in self.compile_bs,
+                        num_tokens=bs * self.num_tokens_per_bs,
+                        tp_group=self.model_runner.tp_group,
+                    ) as forward:
+                        self.capture_one_shape(
+                            bs,
+                            forward,
+                            stream_idx,
+                            variant_label,
+                            dllm_self_conditioning,
+                        )
 
     def capture_one_shape(
         self,
@@ -746,6 +855,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         stream_idx: Optional[int] = None,
         variant_label: Optional[str] = None,
+        dllm_self_conditioning: Optional[bool] = None,
     ):
         bs = size
         num_tokens = bs * self.num_tokens_per_bs
@@ -757,7 +867,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ), "Breakable CUDA graph is required for --debug-cuda-graph"
 
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
-            size, stream_idx=stream_idx
+            size,
+            stream_idx=stream_idx,
+            dllm_self_conditioning=dllm_self_conditioning,
         )
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
@@ -816,7 +928,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 else contextlib.nullcontext()
             )
             with canary_ctx:
-                shape_key = self._make_graph_key(bs, stream_idx, variant_label)
+                shape_key = self._make_graph_key(
+                    bs,
+                    stream_idx,
+                    variant_label,
+                    dllm_self_conditioning,
+                )
                 self.backend.capture_one(
                     shape_key,
                     run_once,
@@ -873,6 +990,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # In speculative decoding, these two fields are still needed.
             self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)
+            self._copy_dllm_self_conditioning(
+                forward_batch,
+                bs=self.bs,
+                num_tokens=self.raw_num_token,
+            )
             if (
                 self.model_runner.spec_algorithm.is_dflash()
                 and self.model_runner.is_draft_worker
@@ -881,10 +1003,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.buffers.input_embeds[: self.raw_num_token].copy_(
                     forward_batch.input_embeds
                 )
-            variant_label = self._resolve_lora_variant(forward_batch)
             stream_idx = get_current_stream_idx() if self.enable_pdmux else None
-            self._replay_graph_key = self._make_graph_key(
-                self.bs, stream_idx, variant_label
+            self._replay_graph_key = self._make_runtime_graph_key(
+                forward_batch,
+                bs=self.bs,
+                stream_idx=stream_idx,
             )
             return
 
@@ -957,10 +1080,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.model_runner.hisparse_coordinator is not None:
             self.model_runner.hisparse_coordinator.num_real_reqs.fill_(raw_bs)
 
-        variant_label = self._resolve_lora_variant(forward_batch)
         stream_idx = get_current_stream_idx() if self.enable_pdmux else None
-        self._replay_graph_key = self._make_graph_key(
-            self.bs, stream_idx, variant_label
+        self._replay_graph_key = self._make_runtime_graph_key(
+            forward_batch,
+            bs=self.bs,
+            stream_idx=stream_idx,
         )
 
     def execute(

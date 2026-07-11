@@ -3,6 +3,8 @@ from typing import Any
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.server_args import ServerArgs
 
+DEFAULT_ACLGRAPH_MAX_CONTEXT_LEN = 2048
+
 
 class DllmConfig:
     def __init__(
@@ -22,6 +24,18 @@ class DllmConfig:
         # Uniform-state (renoising) diffusion (DiffusionGemma) vs masked diffusion
         # (LLaDA2 / SDAR). Selects the per-round scheduling in ReqDllmMixin.
         self.is_uniform = is_uniform
+        self.aclgraph_max_context_len = int(
+            algorithm_config.get(
+                "aclgraph_max_context_len",
+                DEFAULT_ACLGRAPH_MAX_CONTEXT_LEN,
+            )
+        )
+        if self.aclgraph_max_context_len <= 0:
+            raise ValueError("aclgraph_max_context_len must be greater than zero")
+
+    def get_aclgraph_context_len(self, model_context_len: int) -> int:
+        """Return the bounded dense-attention capacity used during capture."""
+        return min(model_context_len, self.aclgraph_max_context_len)
 
     @staticmethod
     def from_server_args(

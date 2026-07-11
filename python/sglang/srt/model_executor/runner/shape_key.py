@@ -29,8 +29,12 @@ class ShapeKey:
     stream_idx:   pdmux stream index, or None for single-stream runners.
     variant_label: LoRA-variant label ("lora" / "nolora"), or None
         for runners that don't record per-variant graphs.
+    dllm_self_conditioning: DiffusionGemma decoder topology. False is the
+        first denoising step (no self-conditioning), True is a steady step,
+        and None keeps the legacy key for all other runners.
     """
 
     size: int
     stream_idx: Optional[int] = None
     variant_label: Optional[str] = None
+    dllm_self_conditioning: Optional[bool] = None

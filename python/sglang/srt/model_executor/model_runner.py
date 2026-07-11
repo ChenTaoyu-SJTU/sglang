@@ -2984,6 +2984,17 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         return output
 
+    @staticmethod
+    def _is_prefill_cuda_graph_semantically_safe(
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        """Only ordinary extend batches may use the generic prefill graph.
+
+        Both dLLM encoder (True) and canvas decoder (False) have semantics that
+        are not represented by the generic prefill graph cache key or buffers.
+        """
+        return forward_batch.dllm_is_encoder is None
+
     def _forward_raw(
         self,
         forward_batch: ForwardBatch,
@@ -3040,6 +3051,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 )
             elif (
                 forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                and self._is_prefill_cuda_graph_semantically_safe(forward_batch)
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)

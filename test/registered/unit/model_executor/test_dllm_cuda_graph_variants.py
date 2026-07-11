@@ -1,0 +1,290 @@
+"""CPU-only tests for DiffusionGemma decode graph variants."""
+
+import importlib.util
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
+    AscendTorchNativeAttnBackend,
+)
+from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+    CudaGraphBufferRegistry,
+    GraphSlot,
+)
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+NPU_BACKEND_AVAILABLE = (
+    importlib.util.find_spec("torch_npu") is not None
+    and importlib.util.find_spec("sgl_kernel_npu") is not None
+)
+
+
+class TestDllmCudaGraphVariants(unittest.TestCase):
+    def _runner(self, is_dllm=True):
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.is_dllm = is_dllm
+        runner.use_dllm_self_conditioning_graphs = is_dllm
+        runner.record_nolora_graph = False
+        return runner
+
+    def test_first_and_steady_steps_have_distinct_keys(self):
+        runner = self._runner()
+        first = runner._make_graph_key(1, dllm_self_conditioning=False)
+        steady = runner._make_graph_key(1, dllm_self_conditioning=True)
+
+        self.assertNotEqual(first, steady)
+        self.assertFalse(first.dllm_self_conditioning)
+        self.assertTrue(steady.dllm_self_conditioning)
+
+    def test_non_dllm_key_keeps_optional_variant_unset(self):
+        key = self._runner(is_dllm=False)._make_graph_key(4)
+        self.assertIsNone(key.dllm_self_conditioning)
+
+    def test_other_dllm_algorithm_keeps_optional_variant_unset(self):
+        runner = self._runner()
+        runner.use_dllm_self_conditioning_graphs = False
+        key = runner._make_runtime_graph_key(
+            SimpleNamespace(
+                lora_ids=None,
+                dllm_self_conditioning_logits=torch.zeros((1, 1)),
+            ),
+            bs=1,
+        )
+        self.assertIsNone(key.dllm_self_conditioning)
+
+    def test_runtime_variant_is_selected_from_tensor_presence(self):
+        runner = self._runner()
+        first = SimpleNamespace(dllm_self_conditioning_logits=None)
+        steady = SimpleNamespace(
+            dllm_self_conditioning_logits=torch.zeros((2, 3), dtype=torch.float32)
+        )
+
+        self.assertFalse(runner._resolve_dllm_self_conditioning(first))
+        self.assertTrue(runner._resolve_dllm_self_conditioning(steady))
+        self.assertIsNone(
+            self._runner(is_dllm=False)._resolve_dllm_self_conditioning(first)
+        )
+
+    def test_encoder_never_uses_decoder_graph(self):
+        forward_batch = SimpleNamespace(
+            dllm_is_encoder=True,
+            replace_embeds=None,
+        )
+        self.assertFalse(self._runner().can_run_graph(forward_batch))
+
+    def test_dllm_batches_never_fall_through_to_prefill_graph(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        for dllm_is_encoder in (True, False):
+            with self.subTest(dllm_is_encoder=dllm_is_encoder):
+                self.assertFalse(
+                    ModelRunner._is_prefill_cuda_graph_semantically_safe(
+                        SimpleNamespace(dllm_is_encoder=dllm_is_encoder)
+                    )
+                )
+        self.assertTrue(
+            ModelRunner._is_prefill_cuda_graph_semantically_safe(
+                SimpleNamespace(dllm_is_encoder=None)
+            )
+        )
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
+    def test_graph_pfa_is_scoped_to_gemma4_renoise(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        self.assertTrue(
+            AscendAttnBackend._supports_dllm_graph_attention(
+                SimpleNamespace(algorithm="Gemma4Renoise")
+            )
+        )
+        self.assertFalse(
+            AscendAttnBackend._supports_dllm_graph_attention(
+                SimpleNamespace(algorithm="OtherDllmAlgorithm")
+            )
+        )
+        self.assertFalse(AscendAttnBackend._supports_dllm_graph_attention(None))
+
+    def test_dllm_graph_context_capacity_is_bounded_and_configurable(self):
+        from sglang.srt.dllm.config import DllmConfig
+
+        defaults = DllmConfig(
+            algorithm="Gemma4Renoise",
+            algorithm_config={},
+            block_size=256,
+            mask_id=-1,
+            max_running_requests=1,
+            is_uniform=True,
+        )
+        override = DllmConfig(
+            algorithm="Gemma4Renoise",
+            algorithm_config={"aclgraph_max_context_len": 4096},
+            block_size=256,
+            mask_id=-1,
+            max_running_requests=1,
+            is_uniform=True,
+        )
+
+        self.assertEqual(defaults.get_aclgraph_context_len(262144), 2048)
+        self.assertEqual(override.get_aclgraph_context_len(262144), 4096)
+        self.assertEqual(override.get_aclgraph_context_len(1024), 1024)
+
+    def test_sequences_above_dllm_graph_capacity_fall_back(self):
+        runner = self._runner()
+        runner.dllm_graph_max_context_len = 2048
+
+        self.assertTrue(
+            runner._dllm_graph_context_fits(
+                SimpleNamespace(seq_lens_cpu=torch.tensor([2048]))
+            )
+        )
+        self.assertFalse(
+            runner._dllm_graph_context_fits(
+                SimpleNamespace(seq_lens_cpu=torch.tensor([2049]))
+            )
+        )
+        self.assertFalse(
+            runner._dllm_graph_context_fits(SimpleNamespace(seq_lens_cpu=None))
+        )
+
+    def test_runtime_key_composes_lora_and_dllm_state(self):
+        runner = self._runner()
+        first = SimpleNamespace(
+            lora_ids=None,
+            dllm_self_conditioning_logits=None,
+        )
+        steady = SimpleNamespace(
+            lora_ids=None,
+            dllm_self_conditioning_logits=torch.zeros((1, 1)),
+        )
+
+        self.assertEqual(
+            runner._make_runtime_graph_key(first, bs=1).dllm_self_conditioning,
+            False,
+        )
+        self.assertEqual(
+            runner._make_runtime_graph_key(steady, bs=1).dllm_self_conditioning,
+            True,
+        )
+
+    def test_static_self_conditioning_slot_reuses_storage(self):
+        registry = CudaGraphBufferRegistry(
+            device=torch.device("cpu"), max_bs=2, max_num_tokens=8
+        )
+        slot = registry.register_slot(
+            GraphSlot(
+                name="dllm_self_conditioning_logits",
+                shape_fn=lambda _bs, max_tokens: (max_tokens, 16),
+                dtype=torch.float32,
+                axis="tokens",
+            )
+        )
+        original_ptr = slot.buffer.data_ptr()
+        source = torch.arange(64, dtype=torch.float32).view(4, 16)
+        fb = SimpleNamespace(dllm_self_conditioning_logits=source)
+
+        registry.fill_from(
+            fb,
+            raw_bs=1,
+            padded_bs=1,
+            raw_num_tokens=4,
+            padded_num_tokens=4,
+        )
+
+        self.assertEqual(slot.buffer.data_ptr(), original_ptr)
+        self.assertTrue(torch.equal(slot.slice_for(1, 4), source))
+
+    def test_runner_registers_fp32_self_conditioning_slot(self):
+        runner = self._runner()
+        runner.max_num_token = 8
+        runner.device = torch.device("cpu")
+        runner.model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(vocab_size=16)
+        )
+        runner.buffer_registry = CudaGraphBufferRegistry(
+            device=torch.device("cpu"), max_bs=2, max_num_tokens=8
+        )
+
+        runner._register_dllm_self_conditioning_buffer()
+
+        slot = runner.buffer_registry.get_slot("dllm_self_conditioning_logits")
+        self.assertEqual(slot.buffer.shape, (8, 16))
+        self.assertEqual(slot.buffer.dtype, torch.float32)
+
+
+class TestDllmGraphAttentionMask(unittest.TestCase):
+    def test_mask_matches_native_extend_causal_and_sliding_semantics(self):
+        seq_lens = torch.tensor([300, 520], dtype=torch.int64)
+        mask = AscendTorchNativeAttnBackend._build_dllm_graph_attention_mask(
+            seq_lens=seq_lens,
+            block_size=256,
+            max_context_len=600,
+            sliding_window_size=128,
+            causal=False,
+        )
+
+        self.assertEqual(mask.shape, (2, 1, 256, 600))
+        # Request 0: prefix=44 and its sliding lower bound is clamped to 0.
+        self.assertFalse(mask[0, 0, 0, 0])
+        self.assertFalse(mask[0, 0, 0, 44])
+        self.assertFalse(mask[0, 0, 0, 299])
+        self.assertTrue(mask[0, 0, 0, 300])
+        self.assertFalse(mask[0, 0, 255, 299])
+        self.assertTrue(mask[0, 0, 255, 300])
+        # Request 1: prefix=264, so the fixed lower bound is 136.
+        self.assertTrue(mask[1, 0, 0, 135])
+        self.assertFalse(mask[1, 0, 0, 136])
+        self.assertFalse(mask[1, 0, 0, 264])
+        self.assertFalse(mask[1, 0, 0, 519])
+        self.assertTrue(mask[1, 0, 0, 520])
+
+    def test_pfa_does_not_apply_an_implicit_causal_window(self):
+        captured_kwargs = {}
+
+        def fake_pfa(query, key, value, **kwargs):
+            captured_kwargs.update(kwargs)
+            return query
+
+        fake_torch_npu = SimpleNamespace(npu_prompt_flash_attention=fake_pfa)
+        backend = AscendTorchNativeAttnBackend()
+        capacity = 12
+        query = torch.randn(4, 4, 8)
+        k_cache = torch.randn(capacity, 2, 8)
+        v_cache = torch.randn(capacity, 2, 8)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            backend.run_sdpa_forward_dllm_graph(
+                query,
+                k_cache,
+                v_cache,
+                torch.arange(capacity).view(1, capacity),
+                torch.tensor([0]),
+                torch.tensor([8]),
+                block_size=4,
+                max_context_len=capacity,
+                scaling=1.0,
+                enable_gqa=True,
+                causal=False,
+                sliding_window_size=-1,
+            )
+
+        self.assertEqual(captured_kwargs["pre_tokens"], capacity)
+        self.assertEqual(captured_kwargs["next_tokens"], capacity)
+
+
+if __name__ == "__main__":
+    unittest.main()
