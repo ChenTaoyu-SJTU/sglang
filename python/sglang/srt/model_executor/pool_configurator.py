@@ -355,20 +355,40 @@ class SWAChunkCapPoolConfigurator(HybridSWAPoolConfigurator):
         draft_tokens = sa.speculative_num_draft_tokens or 1
         eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
 
-        """
-        __________[padding][eviction_interval][window]
-        Padding to make sure eviction point is page-aligned.
-        """
-        trailing_tokens = window + eviction_interval * draft_tokens + page_size
-        if sa.speculative_algorithm is None:
-            decode_alloc = page_size
-        elif sa.disable_overlap_schedule:
-            # spec-v1: new_tokens_required_next_decode per request.
-            decode_alloc = spec_decode_alloc_len_per_request(sa)
+        self._is_uniform_dllm = getattr(sa, "dllm_algorithm", None) == "Gemma4Renoise"
+        if self._is_uniform_dllm:
+            from sglang.srt.dllm.config import DllmConfig
+
+            # Uniform dLLM admission happens before the next extend can evict
+            # old SWA pages. Bridge that point with the resident semantic
+            # window, one canvas round, page-alignment slack, and the next
+            # canvas allocation. Use the parsed block size so YAML overrides
+            # stay consistent with scheduling and graph capture. HF 1024 is
+            # stored as right-exclusive 1023.
+            dllm_config = DllmConfig.from_server_args(sa, model_config=mr.model_config)
+            assert dllm_config is not None and dllm_config.is_uniform
+            canvas_size = dllm_config.block_size
+            logical_window = window + 1
+            trailing_tokens = ceil_align(
+                logical_window + canvas_size + page_size - 1,
+                page_size,
+            )
+            decode_alloc = ceil_align(canvas_size, page_size)
         else:
-            # spec-v2: the overlap allocator keeps 2 * alloc_len outstanding
-            # (eagle_info_v2.prepare_for_decode: kv_committed_len + 2 * alloc_len).
-            decode_alloc = 2 * get_alloc_len_per_decode(sa)
+            """
+            __________[padding][eviction_interval][window]
+            Padding to make sure eviction point is page-aligned.
+            """
+            trailing_tokens = window + eviction_interval * draft_tokens + page_size
+            if sa.speculative_algorithm is None:
+                decode_alloc = page_size
+            elif sa.disable_overlap_schedule:
+                # spec-v1: new_tokens_required_next_decode per request.
+                decode_alloc = spec_decode_alloc_len_per_request(sa)
+            else:
+                # spec-v2: the overlap allocator keeps 2 * alloc_len outstanding
+                # (eagle_info_v2.prepare_for_decode: kv_committed_len + 2 * alloc_len).
+                decode_alloc = 2 * get_alloc_len_per_decode(sa)
         per_request = trailing_tokens + decode_alloc
 
         num_reqs = sa.max_running_requests // mr.dp_size
@@ -379,9 +399,10 @@ class SWAChunkCapPoolConfigurator(HybridSWAPoolConfigurator):
             )
         else:
             chunks_in_flight = 1 if sa.disable_overlap_schedule else 2
+            chunked_prefill_size = max(0, sa.chunked_prefill_size)
             self._swa_cap = (
                 per_request * num_reqs
-                + chunks_in_flight * sa.chunked_prefill_size
+                + chunks_in_flight * chunked_prefill_size
                 + page_size
             )
 
@@ -429,10 +450,18 @@ class SWAChunkCapPoolConfigurator(HybridSWAPoolConfigurator):
         # Constrained max_total goes to the full pool; SWA stays at its cap.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
+        if self._is_uniform_dllm and full_tokens < swa_tokens:
+            raise RuntimeError(
+                f"max_total_tokens resolves to {full_tokens} page-aligned tokens, "
+                f"below the required SWA pool cap of {swa_tokens} tokens. "
+                "Increase --max-total-tokens or reduce --max-running-requests."
+            )
         return MemoryPoolConfig(
             max_total_num_tokens=full_tokens,
             full_max_total_num_tokens=full_tokens,
-            swa_max_total_num_tokens=min(swa_tokens, max_total_num_tokens),
+            swa_max_total_num_tokens=(
+                swa_tokens if self._is_uniform_dllm else min(swa_tokens, full_tokens)
+            ),
         )
 
 

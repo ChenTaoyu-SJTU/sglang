@@ -579,7 +579,13 @@ class PrefillAdder:
             alloc = min(extend_input_len, self.rem_chunk_tokens)
         else:
             alloc = extend_input_len
-        budget = max(alloc, self.tree_cache.sliding_window_size) + self.page_size
+        if self.dllm_config is not None and self.dllm_config.is_uniform:
+            # The resident window is already reflected in available SWA slots.
+            # Reserve only the pages newly allocated by this canvas; the shared
+            # one-page guard is applied by _get_dllm_remain_tokens.
+            budget = self.ceil_paged_tokens(alloc)
+        else:
+            budget = max(alloc, self.tree_cache.sliding_window_size) + self.page_size
         if swa_host_hit_length > 0:
             budget += self.ceil_paged_tokens(swa_host_hit_length)
         return budget

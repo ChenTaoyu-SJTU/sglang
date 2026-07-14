@@ -8,7 +8,7 @@ invariants hold (tokens * per_token_cost <= available_bytes).
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -64,6 +64,9 @@ def _make_model_runner(
     disaggregation_mode="null",
     max_running_requests=None,
     disaggregation_decode_extra_slots=0,
+    dllm_algorithm=None,
+    dllm_algorithm_config=None,
+    canvas_length=None,
 ):
     """Create a mock ModelRunner with the fields configurators need."""
     mr = MagicMock()
@@ -95,7 +98,14 @@ def _make_model_runner(
     mc.swa_v_head_dim = swa_v_head_dim or v_head_dim
     mc.get_num_kv_heads = lambda tp_size: num_kv_heads
     mc.get_swa_num_kv_heads = lambda tp_size: swa_num_kv_heads or num_kv_heads
-    mc.hf_config = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    architecture = (
+        "DiffusionGemmaForBlockDiffusion"
+        if dllm_algorithm == "Gemma4Renoise"
+        else "LlamaForCausalLM"
+    )
+    mc.hf_config = SimpleNamespace(architectures=[architecture])
+    if canvas_length is not None:
+        mc.hf_config.canvas_length = canvas_length
     mr.model_config = mc
 
     mr.kv_cache_dtype = "fake_bf16"
@@ -116,6 +126,8 @@ def _make_model_runner(
     sa.disaggregation_mode = disaggregation_mode
     sa.max_running_requests = max_running_requests
     sa.disaggregation_decode_extra_slots = disaggregation_decode_extra_slots
+    sa.dllm_algorithm = dllm_algorithm
+    sa.dllm_algorithm_config = dllm_algorithm_config
     mr.server_args = sa
 
     spec = MagicMock()
@@ -421,6 +433,144 @@ class TestHybridSWAConfigurator(unittest.TestCase):
         # cap = 20 * max_running_requests(2) + 36 = 76.
         self.assertEqual(config.swa_max_total_num_tokens, 76)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
+
+    def test_chunk_cache_cap_constrained_non_dllm_preserves_clamping(self):
+        mr = _make_model_runner(
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_num_kv_heads=4,
+            swa_full_tokens_ratio=0.5,
+            disable_radix_cache=True,
+            chunked_prefill_size=16,
+            sliding_window_size=8,
+            page_size=4,
+            max_running_requests=2,
+            disaggregation_mode="prefill",
+            disable_overlap_schedule=False,
+        )
+        with mock_cpu_env():
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            config = cfg.calculate_pool_sizes_from_max_tokens(
+                max_total_num_tokens=40,
+                page_size=4,
+            )
+
+        # The unconstrained SWA cap is 76, but non-dLLM callers retain the
+        # historical behavior of clamping it to the explicit token budget.
+        self.assertEqual(config.full_max_total_num_tokens, 40)
+        self.assertEqual(config.swa_max_total_num_tokens, 40)
+
+    def test_chunk_cache_cap_uniform_dllm_uses_canvas_headroom(self):
+        expected_caps = {
+            (128, 1): 1792,
+            (128, 4): 6784,
+            (256, 1): 2048,
+            (256, 4): 7424,
+        }
+        for eviction_interval in (1, 128):
+            for (page_size, batch_size), expected_cap in expected_caps.items():
+                with self.subTest(
+                    eviction_interval=eviction_interval,
+                    page_size=page_size,
+                    batch_size=batch_size,
+                ):
+                    mr = _make_model_runner(
+                        is_hybrid_swa=True,
+                        full_attention_layer_ids=[0],
+                        swa_attention_layer_ids=[1],
+                        swa_num_kv_heads=4,
+                        disable_radix_cache=True,
+                        chunked_prefill_size=-1,
+                        disable_overlap_schedule=True,
+                        sliding_window_size=1023,
+                        page_size=page_size,
+                        max_running_requests=batch_size,
+                        dllm_algorithm="Gemma4Renoise",
+                        canvas_length=256,
+                    )
+                    with mock_cpu_env(swa_eviction_interval=eviction_interval):
+                        from sglang.srt.model_executor.pool_configurator import (
+                            create_memory_pool_configurator,
+                        )
+
+                        cfg = create_memory_pool_configurator(mr)
+                        config = cfg.calculate_pool_sizes(
+                            available_bytes=10_000_000,
+                            page_size=page_size,
+                        )
+
+                    self.assertEqual(
+                        config.swa_max_total_num_tokens,
+                        expected_cap,
+                    )
+
+    def test_chunk_cache_cap_uniform_dllm_uses_overridden_block_size(self):
+        mr = _make_model_runner(
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_num_kv_heads=4,
+            disable_radix_cache=True,
+            chunked_prefill_size=-1,
+            disable_overlap_schedule=True,
+            sliding_window_size=1023,
+            page_size=128,
+            max_running_requests=2,
+            dllm_algorithm="Gemma4Renoise",
+            dllm_algorithm_config="override.yaml",
+            canvas_length=256,
+        )
+        with (
+            mock_cpu_env(),
+            patch("builtins.open", mock_open(read_data="block_size: 300\n")),
+        ):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            config = cfg.calculate_pool_sizes(
+                available_bytes=10_000_000,
+                page_size=128,
+            )
+
+        # resident = align(1024 + 300 + 127, 128) = 1536;
+        # next canvas = align(300, 128) = 384; 2 * (1536 + 384) + guard 128.
+        self.assertEqual(config.swa_max_total_num_tokens, 3968)
+
+    def test_chunk_cache_cap_rejects_max_total_below_required_swa_cap(self):
+        mr = _make_model_runner(
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_num_kv_heads=4,
+            disable_radix_cache=True,
+            chunked_prefill_size=-1,
+            disable_overlap_schedule=True,
+            sliding_window_size=1023,
+            page_size=128,
+            max_running_requests=1,
+            dllm_algorithm="Gemma4Renoise",
+            canvas_length=256,
+        )
+        with mock_cpu_env():
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            with self.assertRaisesRegex(RuntimeError, "required SWA pool cap of 1792"):
+                cfg.calculate_pool_sizes_from_max_tokens(1791, page_size=128)
+
+            config = cfg.calculate_pool_sizes_from_max_tokens(1792, page_size=128)
+
+        self.assertEqual(config.full_max_total_num_tokens, 1792)
+        self.assertEqual(config.swa_max_total_num_tokens, 1792)
 
     def test_chunk_cache_cap_disagg_decode_pre_alloc(self):
         # decode adds disaggregation_decode_extra_slots in-transfer slots to the

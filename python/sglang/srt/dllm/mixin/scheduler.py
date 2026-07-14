@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, List, Optional, Set, Union
-
 from http import HTTPStatus
+from typing import TYPE_CHECKING, List, Optional, Set, Union
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
@@ -296,7 +295,7 @@ class SchedulerDllmMixin:
             return
         if (
             self._dllm_pool_headroom()
-            > self.dllm_config.block_size + self.token_to_kv_pool_allocator.page_size
+            >= self.dllm_config.block_size + self.token_to_kv_pool_allocator.page_size
         ):
             return
 

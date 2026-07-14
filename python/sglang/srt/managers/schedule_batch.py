@@ -2906,14 +2906,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _evict_swa(self, req: Req, pre_len: int):
         assert self.tree_cache.supports_swa(), "prefix cache must support swa"
+        is_chunk_cache = self.tree_cache.is_chunk_cache()
+        sliding_window_size = self.tree_cache.sliding_window_size
+        dllm_config = getattr(self, "dllm_config", None)
+
+        # Gemma4Renoise stores the HF 1024-token window as the right-exclusive
+        # SGLang value 1023. SWAChunkCache drops the radix-only page margin, so
+        # eviction must restore the semantic width here or the page containing
+        # the 1024th history token can be released at an alignment boundary.
+        if (
+            is_chunk_cache
+            and dllm_config is not None
+            and dllm_config.algorithm == "Gemma4Renoise"
+        ):
+            sliding_window_size += 1
+
         free_swa_out_of_window_slots(
             req,
             pre_len,
-            sliding_window_size=self.tree_cache.sliding_window_size,
+            sliding_window_size=sliding_window_size,
             page_size=self.tree_cache.page_size,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            drop_page_margin=self.tree_cache.is_chunk_cache(),
+            drop_page_margin=is_chunk_cache,
         )
 
     def __str__(self):

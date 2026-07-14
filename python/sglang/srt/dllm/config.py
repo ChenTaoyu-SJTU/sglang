@@ -40,15 +40,17 @@ class DllmConfig:
     @staticmethod
     def from_server_args(
         server_args: ServerArgs,
+        model_config: ModelConfig | None = None,
     ):
         if server_args.dllm_algorithm is None:
             return None
 
-        model_config = ModelConfig.from_server_args(
-            server_args,
-            model_path=server_args.model_path,
-            model_revision=server_args.revision,
-        )
+        if model_config is None:
+            model_config = ModelConfig.from_server_args(
+                server_args,
+                model_path=server_args.model_path,
+                model_revision=server_args.revision,
+            )
         DLLM_PARAMS = {
             "LLaDA2MoeModelLM": {"block_size": 32, "mask_id": 156895},
             "SDARForCausalLM": {"block_size": 4, "mask_id": 151669},
