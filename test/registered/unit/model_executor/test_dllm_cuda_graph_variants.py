@@ -167,6 +167,97 @@ class TestDllmCudaGraphVariants(unittest.TestCase):
         NPU_BACKEND_AVAILABLE,
         "requires torch_npu and sgl_kernel_npu",
     )
+    def test_dllm_graph_replay_updates_fia_kv_lengths(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
+            NPUGraphRunner,
+        )
+
+        runner = NPUGraphRunner.__new__(NPUGraphRunner)
+        runner.is_dllm = True
+        runner.if_use_v2 = False
+        runner.bs = 4
+        runner.raw_bs = 2
+        runner.num_tokens_per_bs = 256
+        runner.seq_len_fill_value = 256
+        runner.backend = MagicMock()
+        runner.backend.replay_with_input_update.return_value = "output"
+        runner._init_arch_map()
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+            seq_lens=torch.tensor([384, 512]),
+        )
+
+        output = runner._replay_with_seq_lens_update("graph-key", forward_batch)
+
+        self.assertEqual(output, "output")
+        runner.backend.replay_with_input_update.assert_called_once_with(
+            "graph-key",
+            seq_lens=[384, 512, 256, 256],
+            attr_name="actual_seq_lengths_kv",
+            attr_type=[],
+        )
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
+    def test_dllm_graph_replay_updates_full_and_window_fia_lengths(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
+            NPUGraphRunner,
+        )
+
+        runner = NPUGraphRunner.__new__(NPUGraphRunner)
+        runner.is_dllm = True
+        runner.if_use_v2 = False
+        runner.use_dllm_window_fia = True
+        runner.use_dllm_grouped_fia_v2 = True
+        runner.bs = 4
+        runner.raw_bs = 2
+        runner.num_tokens_per_bs = 256
+        runner.seq_len_fill_value = 256
+        runner.attn_backend = SimpleNamespace(
+            get_dllm_fia_group_kv_lens=MagicMock(
+                return_value={
+                    "full": [5141, 5141, 256, 256],
+                    "window": [1301, 1301, 256, 256],
+                }
+            )
+        )
+        runner.backend = MagicMock()
+        runner.backend.build_dllm_cpu_update_input.return_value = [
+            {"actual_seq_kvlen": [5141, 5141, 256, 256]},
+            {"actual_seq_kvlen": [1301, 1301, 256, 256]},
+        ]
+        runner.backend.replay_with_input_update.return_value = "output"
+        runner._init_arch_map()
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+            seq_lens=torch.tensor([5141, 5141]),
+        )
+
+        output = runner._replay_with_seq_lens_update("graph-key", forward_batch)
+
+        self.assertEqual(output, "output")
+        runner.backend.build_dllm_cpu_update_input.assert_called_once_with(
+            "graph-key",
+            {
+                "full": [5141, 5141, 256, 256],
+                "window": [1301, 1301, 256, 256],
+            },
+        )
+        runner.backend.replay_with_input_update.assert_called_once_with(
+            "graph-key",
+            seq_lens=None,
+            cpu_update_input=[
+                {"actual_seq_kvlen": [5141, 5141, 256, 256]},
+                {"actual_seq_kvlen": [1301, 1301, 256, 256]},
+            ],
+        )
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
     def test_eager_pfa_debug_path_respects_graph_capacity(self):
         from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
             AscendAttnBackend,
@@ -315,7 +406,423 @@ class TestDllmCudaGraphVariants(unittest.TestCase):
         self.assertIn("sampler_mean_ms=60.000", canvas_line)
 
 
+class TestDllmFiaV2GraphUpdatePlan(unittest.TestCase):
+    @staticmethod
+    def _record(name, **kwargs):
+        return SimpleNamespace(
+            op_cache_entry=SimpleNamespace(__name__=name),
+            args=(),
+            kwargs=kwargs,
+        )
+
+    @staticmethod
+    def _graph(records):
+        return SimpleNamespace(
+            graph_dispatch_mode=SimpleNamespace(graph_dispatch_records=records)
+        )
+
+    @staticmethod
+    def _capture_backend(attn_backend, *, enable_pdmux=False):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            NPUCudaGraphBackend,
+        )
+
+        backend = NPUCudaGraphBackend.__new__(NPUCudaGraphBackend)
+        backend._cuda_graph_runner = SimpleNamespace(
+            attn_backend=attn_backend,
+            is_dllm=True,
+            enable_pdmux=enable_pdmux,
+        )
+        return backend
+
+    def test_capture_backend_accepts_direct_ascend_owner(self):
+        direct = SimpleNamespace(begin_dllm_fia_graph_capture=MagicMock())
+        backend = self._capture_backend(direct)
+
+        with patch.dict("os.environ", {"SGLANG_DG_WINDOW_ATTN_BACKEND": "fia_v2"}):
+            self.assertIs(backend._get_dllm_fia_capture_backend(), direct)
+
+    def test_capture_backend_rejects_unbound_wrapper_topologies(self):
+        wrappers = (
+            SimpleNamespace(prefill_backend=object(), decode_backend=object()),
+            SimpleNamespace(primary=object(), children=[object(), object()]),
+        )
+        with patch.dict("os.environ", {"SGLANG_DG_WINDOW_ATTN_BACKEND": "fia_v2"}):
+            for wrapper in wrappers:
+                with self.subTest(wrapper=wrapper):
+                    backend = self._capture_backend(wrapper)
+                    with self.assertRaisesRegex(RuntimeError, "direct Ascend"):
+                        backend._get_dllm_fia_capture_backend()
+
+            backend = self._capture_backend(
+                SimpleNamespace(begin_dllm_fia_graph_capture=MagicMock()),
+                enable_pdmux=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "direct Ascend"):
+                backend._get_dllm_fia_capture_backend()
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
+    def test_grouped_fia_opt_in_controls_full_routing_and_padding(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.dllm_block_size = 256
+        layer = SimpleNamespace(qk_head_dim=512)
+
+        backend.use_dllm_grouped_fia_v2 = False
+        self.assertFalse(backend._should_use_dllm_full_fia_v2(layer, False))
+        self.assertEqual(backend.get_cuda_graph_seq_len_fill_value(), 0)
+
+        backend.use_dllm_grouped_fia_v2 = True
+        self.assertTrue(backend._should_use_dllm_full_fia_v2(layer, False))
+        self.assertFalse(backend._should_use_dllm_full_fia_v2(layer, True))
+        self.assertFalse(
+            backend._should_use_dllm_full_fia_v2(
+                SimpleNamespace(qk_head_dim=256),
+                False,
+            )
+        )
+        self.assertEqual(backend.get_cuda_graph_seq_len_fill_value(), 256)
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
+    def test_dllm_replay_updates_only_grouped_fia_graphs(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_graph_runner import (
+            NPUGraphRunner,
+        )
+
+        runner = NPUGraphRunner.__new__(NPUGraphRunner)
+        runner.backend = MagicMock()
+        runner.backend.replay.return_value = "pfa-output"
+        runner._replay_with_seq_lens_update = MagicMock(return_value="fia-output")
+        forward_batch = SimpleNamespace()
+
+        runner.use_dllm_grouped_fia_v2 = False
+        self.assertEqual(
+            runner._replay_dllm_graph("graph-key", forward_batch),
+            "pfa-output",
+        )
+        runner.backend.replay.assert_called_once_with("graph-key", forward_batch)
+        runner._replay_with_seq_lens_update.assert_not_called()
+
+        runner.backend.reset_mock()
+        runner._replay_with_seq_lens_update.reset_mock()
+        runner.use_dllm_grouped_fia_v2 = True
+        self.assertEqual(
+            runner._replay_dllm_graph("graph-key", forward_batch),
+            "fia-output",
+        )
+        runner._replay_with_seq_lens_update.assert_called_once_with(
+            "graph-key",
+            forward_batch,
+        )
+        runner.backend.replay.assert_not_called()
+
+    def test_plan_keeps_passthrough_and_distinct_group_lengths(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            NPUCudaGraphBackend,
+        )
+
+        records = [
+            self._record("npu_paged_attention.out"),
+            self._record(
+                "npu_fused_infer_attention_score_v2.out",
+                actual_seq_kvlen=[256, 256],
+                atten_mask=torch.ones((2, 1, 4, 8), dtype=torch.bool),
+            ),
+            self._record(
+                "npu_fused_infer_attention_score_v2.out",
+                actual_seq_kvlen=[256, 256],
+                atten_mask=None,
+            ),
+            self._record(
+                "npu_fused_infer_attention_score_v2.default",
+                actual_seq_kvlen=[256, 256],
+                atten_mask=torch.ones((2, 1, 4, 8), dtype=torch.bool),
+            ),
+        ]
+        identities = [
+            SimpleNamespace(
+                layer_id=0,
+                phase="decoder",
+                group=SimpleNamespace(value="window"),
+            ),
+            SimpleNamespace(
+                layer_id=1,
+                phase="decoder",
+                group=SimpleNamespace(value="full"),
+            ),
+            SimpleNamespace(
+                layer_id=2,
+                phase="decoder",
+                group=SimpleNamespace(value="window"),
+            ),
+        ]
+        graph = self._graph(records)
+        plan = NPUCudaGraphBackend._build_dllm_graph_update_plan(graph, identities)
+
+        backend = NPUCudaGraphBackend.__new__(NPUCudaGraphBackend)
+        backend._graphs = {"shape": graph}
+        backend._dllm_graph_update_plans = {"shape": plan}
+        payload = backend.build_dllm_cpu_update_input(
+            "shape",
+            {
+                "full": [1536, 1536],
+                "window": [1280, 1293],
+            },
+        )
+
+        self.assertEqual(
+            payload,
+            [
+                {},
+                {"actual_seq_kvlen": [1280, 1293]},
+                {"actual_seq_kvlen": [1536, 1536]},
+                {"actual_seq_kvlen": [1280, 1293]},
+            ],
+        )
+        self.assertEqual(len(payload), len(records))
+
+    def test_plan_rejects_identity_record_count_mismatch(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            NPUCudaGraphBackend,
+        )
+
+        graph = self._graph(
+            [
+                self._record(
+                    "npu_fused_infer_attention_score_v2.out",
+                    actual_seq_kvlen=[256],
+                    atten_mask=None,
+                )
+            ]
+        )
+        identities = [
+            SimpleNamespace(
+                layer_id=0,
+                phase="decoder",
+                group=SimpleNamespace(value="full"),
+            ),
+            SimpleNamespace(
+                layer_id=1,
+                phase="decoder",
+                group=SimpleNamespace(value="window"),
+            ),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "fewer FIA V2"):
+            NPUCudaGraphBackend._build_dllm_graph_update_plan(graph, identities)
+
+    def test_replay_does_not_start_after_input_update_failure(self):
+        from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+            NPUCudaGraphBackend,
+        )
+
+        graph = MagicMock()
+        graph.update.side_effect = ValueError("bad update")
+        backend = NPUCudaGraphBackend.__new__(NPUCudaGraphBackend)
+        backend._graphs = {"shape": graph}
+        backend._outputs = {"shape": "output"}
+
+        with self.assertRaisesRegex(RuntimeError, "input update failed") as raised:
+            backend.replay_with_input_update(
+                "shape",
+                seq_lens=None,
+                cpu_update_input=[{}, {}],
+            )
+
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
+        graph.replay.assert_not_called()
+
+    @unittest.skipUnless(
+        NPU_BACKEND_AVAILABLE,
+        "requires torch_npu and sgl_kernel_npu",
+    )
+    def test_compact_window_metadata_restores_inclusive_width_and_page_margin(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.device = torch.device("cpu")
+        backend.page_size = 256
+        backend.dllm_block_size = 256
+        backend.sliding_window_size = 1023
+        backend.dllm_logical_window_size = 1024
+        backend.dllm_swa_page_count = 6
+        backend.dllm_swa_kv_capacity = 1536
+        backend.graph_metadata = {}
+        backend.req_to_token = torch.stack(
+            [torch.arange(2000), torch.arange(2000, 4000)]
+        )
+        backend.full_to_swa_index_mapping = torch.arange(4000)
+
+        block_tables, mask, kv_lens = backend._build_dllm_compact_swa_metadata(
+            torch.tensor([0, 1]),
+            torch.tensor([1536, 1549]),
+        )
+
+        self.assertEqual(block_tables.shape, (2, 6))
+        self.assertEqual(block_tables.dtype, torch.int32)
+        self.assertTrue(block_tables.is_contiguous())
+        self.assertEqual(kv_lens, [1280, 1293])
+        self.assertEqual(mask.shape, (2, 1, 256, 1536))
+        self.assertFalse(mask[0, :, :, :1280].any())
+        self.assertTrue(mask[0, :, :, 1280:].all())
+        self.assertTrue(mask[1, :, :, :13].all())
+        self.assertFalse(mask[1, :, :, 13:1293].any())
+        self.assertTrue(mask[1, :, :, 1293:].all())
+
+
 class TestDllmGraphAttentionMask(unittest.TestCase):
+    def test_window_graph_fia_v2_uses_compact_bsnd_paged_kv(self):
+        captured = {}
+
+        def fake_fia_v2(**kwargs):
+            captured.update(kwargs)
+            return kwargs["query"], torch.empty(0)
+
+        fake_torch_npu = SimpleNamespace(npu_fused_infer_attention_score_v2=fake_fia_v2)
+        backend = AscendTorchNativeAttnBackend()
+        batch_size = 2
+        canvas_size = 4
+        page_size = 2
+        q_heads = 4
+        kv_heads = 2
+        head_dim = 8
+        num_blocks = 6
+        query = torch.randn(batch_size * canvas_size, q_heads, head_dim)
+        k_cache = torch.randn(num_blocks * page_size, kv_heads, head_dim)
+        v_cache = torch.randn_like(k_cache)
+        block_table = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+        mask = torch.zeros(batch_size, 1, canvas_size, 3 * page_size, dtype=torch.bool)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            output = backend.run_fia_forward_dllm_graph_window(
+                query,
+                k_cache,
+                v_cache,
+                block_table,
+                mask,
+                actual_seq_kvlen=[5, 6],
+                canvas_size=canvas_size,
+                page_size=page_size,
+                scaling=0.5,
+            )
+
+        self.assertEqual(captured["query"].shape, (2, 4, 4, 8))
+        self.assertEqual(captured["key"].shape, (6, 2, 16))
+        self.assertEqual(captured["value"].shape, captured["key"].shape)
+        self.assertIs(captured["block_table"], block_table)
+        self.assertIs(captured["atten_mask"], mask)
+        self.assertEqual(captured["input_layout"], "BSND")
+        self.assertEqual(captured["actual_seq_qlen"], [4, 4])
+        self.assertEqual(captured["actual_seq_kvlen"], [5, 6])
+        self.assertEqual(captured["sparse_mode"], 0)
+        self.assertEqual(captured["inner_precise"], 2)
+        self.assertEqual(output.shape, query.shape)
+
+    def test_full_graph_fia_v2_uses_bsnd_paged_kv_and_runtime_lengths(self):
+        captured = {}
+
+        def fake_fia_v2(**kwargs):
+            captured.update(kwargs)
+            return kwargs["query"], torch.empty(0)
+
+        fake_torch_npu = SimpleNamespace(npu_fused_infer_attention_score_v2=fake_fia_v2)
+        backend = AscendTorchNativeAttnBackend()
+        batch_size = 2
+        canvas_size = 4
+        page_size = 2
+        q_heads = 4
+        kv_heads = 2
+        head_dim = 8
+        num_blocks = 6
+        query = torch.randn(batch_size * canvas_size, q_heads, head_dim)
+        k_cache = torch.randn(num_blocks * page_size, kv_heads, head_dim)
+        v_cache = torch.randn_like(k_cache)
+        block_table = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            output = backend.run_fia_v2_forward_dllm_graph_full(
+                query,
+                k_cache,
+                v_cache,
+                block_table,
+                actual_seq_kvlen=[5, 6],
+                canvas_size=canvas_size,
+                page_size=page_size,
+                scaling=0.5,
+            )
+
+        self.assertEqual(captured["query"].shape, (2, 4, 4, 8))
+        self.assertEqual(captured["key"].shape, (6, 2, 16))
+        self.assertEqual(captured["value"].shape, captured["key"].shape)
+        self.assertIs(captured["block_table"], block_table)
+        self.assertEqual(captured["input_layout"], "BSND")
+        self.assertEqual(captured["actual_seq_qlen"], [4, 4])
+        self.assertEqual(captured["actual_seq_kvlen"], [5, 6])
+        self.assertIsNone(captured["atten_mask"])
+        self.assertEqual(captured["sparse_mode"], 0)
+        self.assertEqual(captured["inner_precise"], 2)
+        self.assertEqual(output.shape, query.shape)
+
+    def test_full_extend_fia_uses_bsnd_paged_kv_without_dense_query_padding(self):
+        calls = []
+
+        def fake_fia_v2(**kwargs):
+            calls.append(kwargs)
+            return kwargs["query"], torch.empty(0)
+
+        fake_torch_npu = SimpleNamespace(npu_fused_infer_attention_score_v2=fake_fia_v2)
+        backend = AscendTorchNativeAttnBackend()
+        page_size = 2
+        q_heads = 4
+        kv_heads = 2
+        head_dim = 8
+        query = torch.randn(5, q_heads, head_dim)
+        k_cache = torch.randn(12, kv_heads, head_dim)
+        v_cache = torch.randn_like(k_cache)
+        block_table = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+        mask = torch.ones((16, 16), dtype=torch.bool).triu_(diagonal=1)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            output = backend.run_fia_forward_dllm_extend_full(
+                query,
+                k_cache,
+                v_cache,
+                block_table,
+                actual_seq_lengths_kv=[5, 6],
+                extend_seq_lengths=[3, 2],
+                atten_mask=mask,
+                page_size=page_size,
+                scaling=0.5,
+            )
+
+        self.assertTrue(torch.equal(output, query))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["query"].shape, (1, 3, q_heads, head_dim))
+        self.assertEqual(calls[1]["query"].shape, (1, 2, q_heads, head_dim))
+        self.assertEqual(
+            calls[0]["key"].shape,
+            (k_cache.shape[0] // page_size, page_size, kv_heads * head_dim),
+        )
+        self.assertEqual(calls[0]["input_layout"], "BSND")
+        self.assertEqual(calls[0]["actual_seq_qlen"], [3])
+        self.assertEqual(calls[1]["actual_seq_qlen"], [2])
+        self.assertEqual(calls[0]["actual_seq_kvlen"], [5])
+        self.assertEqual(calls[1]["actual_seq_kvlen"], [6])
+        self.assertTrue(torch.equal(calls[0]["block_table"], block_table[0:1]))
+        self.assertTrue(torch.equal(calls[1]["block_table"], block_table[1:2]))
+        self.assertTrue(torch.equal(calls[0]["atten_mask"], mask.unsqueeze(0)))
+        self.assertEqual(calls[0]["sparse_mode"], 3)
+
     def test_mask_matches_native_extend_causal_and_sliding_semantics(self):
         seq_lens = torch.tensor([300, 520], dtype=torch.int64)
         mask = AscendTorchNativeAttnBackend._build_dllm_graph_attention_mask(
@@ -389,6 +896,104 @@ class TestDllmGraphAttentionMask(unittest.TestCase):
         )
 
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    def test_sliding_graph_physically_gathers_only_window_plus_canvas(self):
+        captured = {}
+
+        def fake_pfa(query, key, value, **kwargs):
+            captured["key"] = key
+            captured["value"] = value
+            captured.update(kwargs)
+            return query
+
+        fake_torch_npu = SimpleNamespace(npu_prompt_flash_attention=fake_pfa)
+        backend = AscendTorchNativeAttnBackend()
+        max_context_len = 20
+        block_size = 4
+        sliding_window_size = 3
+        kv_capacity = sliding_window_size + block_size
+        kv_heads = 2
+        head_dim = 8
+        query = torch.randn(2 * block_size, 4, head_dim)
+        full_cache_slots = 2 * max_context_len
+        full_to_swa_mapping = torch.arange(full_cache_slots) + full_cache_slots
+        slot_ids = torch.arange(2 * full_cache_slots, dtype=torch.float32)
+        k_cache = slot_ids[:, None, None].expand(-1, kv_heads, head_dim).clone()
+        v_cache = k_cache + 100
+        req_to_token = torch.arange(full_cache_slots).view(2, max_context_len)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            backend.run_sdpa_forward_dllm_graph(
+                query,
+                k_cache,
+                v_cache,
+                req_to_token,
+                torch.tensor([0, 1]),
+                torch.tensor([6, 12]),
+                block_size=block_size,
+                max_context_len=max_context_len,
+                scaling=1.0,
+                enable_gqa=True,
+                causal=False,
+                sliding_window_size=sliding_window_size,
+                full_to_swa_mapping=full_to_swa_mapping,
+            )
+
+        self.assertEqual(
+            captured["key"].shape,
+            (2, kv_capacity, kv_heads, head_dim),
+        )
+        # Short request: two prefix tokens + four canvas tokens + one masked pad.
+        torch.testing.assert_close(
+            captured["key"][0, :, 0, 0],
+            torch.tensor([40, 41, 42, 43, 44, 45, 0], dtype=torch.float32),
+        )
+        # Long request: the last three prefix tokens + the complete canvas.
+        torch.testing.assert_close(
+            captured["key"][1, :, 0, 0],
+            torch.arange(65, 72, dtype=torch.float32),
+        )
+        self.assertEqual(captured["atten_mask"].shape, (2, 1, 4, kv_capacity))
+        self.assertTrue(captured["atten_mask"][0, :, :, -1].all())
+        self.assertFalse(captured["atten_mask"][1].any())
+        self.assertEqual(captured["pre_tokens"], kv_capacity)
+        self.assertEqual(captured["next_tokens"], kv_capacity)
+
+        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+            backend.run_sdpa_forward_dllm_graph(
+                query,
+                k_cache,
+                v_cache,
+                req_to_token,
+                torch.tensor([0, 1]),
+                torch.tensor([6, 12]),
+                block_size=block_size,
+                max_context_len=max_context_len,
+                scaling=1.0,
+                enable_gqa=True,
+                causal=True,
+                sliding_window_size=sliding_window_size,
+                full_to_swa_mapping=full_to_swa_mapping,
+            )
+
+        expected_causal_mask = torch.tensor(
+            [
+                [
+                    [False, False, False, True, True, True, True],
+                    [False, False, False, False, True, True, True],
+                    [False, False, False, False, False, True, True],
+                    [False, False, False, False, False, False, True],
+                ],
+                [
+                    [False, False, False, False, True, True, True],
+                    [False, False, False, False, False, True, True],
+                    [False, False, False, False, False, False, True],
+                    [False, False, False, False, False, False, False],
+                ],
+            ],
+            dtype=torch.bool,
+        )[:, None, :, :]
+        self.assertTrue(torch.equal(captured["atten_mask"], expected_causal_mask))
 
     def test_pfa_does_not_apply_an_implicit_causal_window(self):
         captured_kwargs = {}

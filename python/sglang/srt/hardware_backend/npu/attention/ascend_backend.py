@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from enum import Enum
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
 import torch_npu
@@ -42,6 +44,29 @@ logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
 
 
+class DllmAttentionGroup(str, Enum):
+    FULL = "full"
+    WINDOW = "window"
+
+
+@dataclass
+class DllmFIAGroupMetadata:
+    """Static buffers plus the runtime KV length for one attention group."""
+
+    block_tables: torch.Tensor
+    actual_seq_kvlen: List[int]
+    atten_mask: Optional[torch.Tensor] = None
+
+
+@dataclass(frozen=True)
+class DllmFIACaptureIdentity:
+    """SGLang-owned identity for one FIA V2 op recorded in an NPU graph."""
+
+    layer_id: int
+    phase: str
+    group: DllmAttentionGroup
+
+
 def _reshape_kv_for_fia_nz(
     tensor: torch.Tensor, num_heads: int, head_dim: int, page_size: int
 ) -> torch.Tensor:
@@ -72,6 +97,10 @@ class ForwardMetadata:
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
+
+    # Explicit decoder attention groups for the all-FIA-V2 dLLM graph path.
+    # Full reuses block_tables while Window owns compact window+canvas buffers.
+    dllm_fia_groups: Optional[Dict[DllmAttentionGroup, DllmFIAGroupMetadata]] = None
 
     # prefix cache
     prefix_lens: Optional[torch.Tensor] = None
@@ -326,6 +355,8 @@ class AscendAttnBackend(AttentionBackend):
             "SGLANG_DG_COMPARE_MANUAL_NATIVE", "False"
         )
         self._dllm_compared_layers = set()
+        self._dllm_window_backend_logged_layers = set()
+        self._dllm_fia_capture_identities: Optional[List[DllmFIACaptureIdentity]] = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         self.enable_torch_compile = model_runner.server_args.enable_torch_compile
         self.speculative_num_draft_tokens = (
@@ -380,6 +411,50 @@ class AscendAttnBackend(AttentionBackend):
             self.is_dllm_model = True
             self.dllm_block_size = self.dllm_config.block_size
 
+        self.dllm_window_attn_backend = os.getenv(
+            "SGLANG_DG_WINDOW_ATTN_BACKEND", "pfa"
+        ).lower()
+        if self.dllm_window_attn_backend not in ("pfa", "fia_v2"):
+            raise ValueError(
+                "SGLANG_DG_WINDOW_ATTN_BACKEND must be 'pfa' or 'fia_v2', "
+                f"got {self.dllm_window_attn_backend!r}"
+            )
+        self.use_dllm_window_fia = (
+            self.is_dllm_model and self.dllm_window_attn_backend == "fia_v2"
+        )
+        self.dllm_logical_window_size = (
+            self.sliding_window_size + 1
+            if self.is_dllm_model and self.is_hybrid_swa
+            else None
+        )
+        # The grouped path switches both decoder groups to FIA V2.  Keeping it
+        # behind the existing Window-FIA opt-in preserves the V1/PFA fallback.
+        self.use_dllm_grouped_fia_v2 = self.use_dllm_window_fia
+        if self.use_dllm_window_fia:
+            if not self.is_hybrid_swa:
+                raise ValueError(
+                    "DiffusionGemma window FIA requires the hybrid SWA KV pool"
+                )
+            # RadixAttention stores the right-exclusive value (HF 1024 ->
+            # SGLang 1023), so restore the inclusive semantic width here. The
+            # chunk-cache eviction path uses that same width while dropping the
+            # radix-only page margin, independent of the compatibility env flag.
+            window_tokens = self.dllm_logical_window_size + self.dllm_block_size
+            self.dllm_swa_page_count = (
+                window_tokens + 2 * self.page_size - 2
+            ) // self.page_size
+            self.dllm_swa_kv_capacity = self.dllm_swa_page_count * self.page_size
+            logger.info(
+                "[DG_WINDOW_ATTN] requested_backend=fia_v2 "
+                "page_size=%s page_count=%s kv_capacity=%s "
+                "sliding_window=%s canvas_size=%s",
+                self.page_size,
+                self.dllm_swa_page_count,
+                self.dllm_swa_kv_capacity,
+                self.sliding_window_size,
+                self.dllm_block_size,
+            )
+
         self.attn_cp_size = model_runner.attn_cp_size
 
     @staticmethod
@@ -400,6 +475,181 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
         )
+
+    def _should_use_dllm_full_fia_v2(
+        self,
+        layer: RadixAttention,
+        is_swa_layer: bool,
+    ) -> bool:
+        return (
+            self.use_dllm_grouped_fia_v2
+            and layer.qk_head_dim == 512
+            and not is_swa_layer
+        )
+
+    def begin_dllm_fia_graph_capture(self) -> bool:
+        """Start collecting explicit Full/Window identities for one graph."""
+        if not self.use_dllm_grouped_fia_v2:
+            return False
+        if self._dllm_fia_capture_identities is not None:
+            raise RuntimeError("dLLM FIA graph capture identity collector is active")
+        self._dllm_fia_capture_identities = []
+        return True
+
+    def end_dllm_fia_graph_capture(self) -> tuple[DllmFIACaptureIdentity, ...]:
+        """Finish one capture and return identities in exact launch order."""
+        identities = self._dllm_fia_capture_identities
+        self._dllm_fia_capture_identities = None
+        if identities is None:
+            raise RuntimeError("dLLM FIA graph capture identity collector is inactive")
+        return tuple(identities)
+
+    def _record_dllm_fia_capture_identity(
+        self,
+        layer_id: int,
+        group: DllmAttentionGroup,
+    ) -> None:
+        if self._dllm_fia_capture_identities is not None:
+            self._dllm_fia_capture_identities.append(
+                DllmFIACaptureIdentity(
+                    layer_id=layer_id,
+                    phase="decoder",
+                    group=group,
+                )
+            )
+
+    def get_dllm_fia_group_kv_lens(self) -> Dict[str, List[int]]:
+        """Return replay lengths from the metadata already prepared this step."""
+        groups = getattr(self.forward_metadata, "dllm_fia_groups", None)
+        if not groups:
+            raise RuntimeError("dLLM FIA group metadata is unavailable for replay")
+        return {
+            group.value: list(metadata.actual_seq_kvlen)
+            for group, metadata in groups.items()
+        }
+
+    def _build_dllm_compact_swa_metadata(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, List[int]]:
+        """Build page-aligned ``window + canvas`` metadata for dLLM FIA.
+
+        Every query in a DiffusionGemma canvas attends the same logical KV
+        interval.  The first physical page may begin before that interval, so
+        a small rectangular mask trims the leading fragment and tail padding.
+        """
+        seq_lens_cpu = seq_lens_cpu.int()
+        desired_starts = torch.clamp(
+            seq_lens_cpu - self.dllm_block_size - self.dllm_logical_window_size,
+            min=0,
+        )
+        page_starts = (
+            torch.div(
+                desired_starts,
+                self.page_size,
+                rounding_mode="floor",
+            )
+            * self.page_size
+        )
+        compact_lens_cpu = seq_lens_cpu - page_starts
+        if compact_lens_cpu.numel() and (
+            int(compact_lens_cpu.max().item()) > self.dllm_swa_kv_capacity
+        ):
+            raise RuntimeError(
+                "compact dLLM SWA KV length exceeds its fixed graph capacity: "
+                f"max={int(compact_lens_cpu.max().item())}, "
+                f"capacity={self.dllm_swa_kv_capacity}"
+            )
+
+        page_offsets = self.graph_metadata.get("dllm_swa_page_offsets")
+        if page_offsets is None:
+            page_offsets = (
+                torch.arange(
+                    self.dllm_swa_page_count,
+                    device=self.device,
+                    dtype=torch.int64,
+                )
+                * self.page_size
+            )
+        relative_positions = self.graph_metadata.get("dllm_swa_relative_positions")
+        if relative_positions is None:
+            relative_positions = torch.arange(
+                self.dllm_swa_kv_capacity,
+                device=self.device,
+                dtype=torch.int64,
+            )
+
+        page_starts_device = page_starts.to(self.device, dtype=torch.int64)
+        seq_lens_device = seq_lens_cpu.to(self.device, dtype=torch.int64)
+        logical_page_positions = page_starts_device[:, None] + page_offsets[None, :]
+        valid_pages = logical_page_positions < seq_lens_device[:, None]
+        safe_page_positions = torch.where(
+            valid_pages,
+            logical_page_positions,
+            torch.zeros_like(logical_page_positions),
+        )
+        request_indices = (
+            req_pool_indices[: seq_lens_cpu.shape[0]]
+            .to(device=self.device, dtype=torch.int64)
+            .unsqueeze(1)
+            .expand_as(safe_page_positions)
+        )
+        full_token_locs = self.req_to_token[
+            request_indices,
+            safe_page_positions,
+        ]
+        safe_full_token_locs = torch.where(
+            valid_pages,
+            full_token_locs,
+            torch.zeros_like(full_token_locs),
+        ).clamp(min=0)
+        block_tables = (
+            self.full_to_swa_index_mapping[safe_full_token_locs] // self.page_size
+        )
+        block_tables = torch.where(
+            valid_pages,
+            block_tables,
+            torch.zeros_like(block_tables),
+        ).to(torch.int32)
+
+        left_trim = (desired_starts - page_starts).to(self.device, dtype=torch.int64)
+        compact_lens_device = compact_lens_cpu.to(self.device, dtype=torch.int64)
+        row_mask = (relative_positions[None, :] < left_trim[:, None]) | (
+            relative_positions[None, :] >= compact_lens_device[:, None]
+        )
+        mask = (
+            row_mask[:, None, None, :]
+            .expand(
+                -1,
+                1,
+                self.dllm_block_size,
+                -1,
+            )
+            .contiguous()
+        )
+        return block_tables.contiguous(), mask, compact_lens_cpu.tolist()
+
+    @staticmethod
+    def _set_dllm_fia_groups(
+        metadata: ForwardMetadata,
+        *,
+        full_kv_lens: List[int],
+        window_block_tables: torch.Tensor,
+        window_mask: torch.Tensor,
+        window_kv_lens: List[int],
+    ) -> None:
+        metadata.dllm_fia_groups = {
+            DllmAttentionGroup.FULL: DllmFIAGroupMetadata(
+                block_tables=metadata.block_tables,
+                actual_seq_kvlen=full_kv_lens,
+            ),
+            DllmAttentionGroup.WINDOW: DllmFIAGroupMetadata(
+                block_tables=window_block_tables,
+                actual_seq_kvlen=window_kv_lens,
+                atten_mask=window_mask,
+            ),
+        }
 
     @staticmethod
     def _can_use_tnd(layer: RadixAttention) -> bool:
@@ -541,6 +791,24 @@ class AscendAttnBackend(AttentionBackend):
                 )
             )
 
+        if (
+            self.use_dllm_grouped_fia_v2
+            and getattr(forward_batch, "dllm_is_encoder", None) is False
+        ):
+            window_block_tables, window_mask, window_kv_lens = (
+                self._build_dllm_compact_swa_metadata(
+                    forward_batch.req_pool_indices,
+                    self.forward_metadata.seq_lens_cpu_int,
+                )
+            )
+            self._set_dllm_fia_groups(
+                self.forward_metadata,
+                full_kv_lens=self.forward_metadata.seq_lens_cpu_int.tolist(),
+                window_block_tables=window_block_tables,
+                window_mask=window_mask,
+                window_kv_lens=window_kv_lens,
+            )
+
         self.graph_mode = False
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
@@ -573,6 +841,35 @@ class AscendAttnBackend(AttentionBackend):
             self.graph_metadata["swa_indices"] = torch.arange(
                 total_context_len, device=self.device, dtype=torch.int32
             )
+        if self.use_dllm_grouped_fia_v2:
+            self.graph_metadata["dllm_swa_block_tables"] = torch.zeros(
+                (max_bs, self.dllm_swa_page_count),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.graph_metadata["dllm_swa_mask"] = torch.ones(
+                (
+                    max_bs,
+                    1,
+                    self.dllm_block_size,
+                    self.dllm_swa_kv_capacity,
+                ),
+                dtype=torch.bool,
+                device=self.device,
+            )
+            self.graph_metadata["dllm_swa_page_offsets"] = (
+                torch.arange(
+                    self.dllm_swa_page_count,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                * self.page_size
+            )
+            self.graph_metadata["dllm_swa_relative_positions"] = torch.arange(
+                self.dllm_swa_kv_capacity,
+                dtype=torch.int64,
+                device=self.device,
+            )
         if self.use_sliding_window_kv_pool:
             # refilled in place at replay; the captured graph reads this storage
             self.swa_out_cache_loc_buf = torch.zeros(
@@ -604,6 +901,16 @@ class AscendAttnBackend(AttentionBackend):
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
             metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
+        if self.use_dllm_grouped_fia_v2:
+            self._set_dllm_fia_groups(
+                metadata,
+                full_kv_lens=[],
+                window_block_tables=self.graph_metadata["dllm_swa_block_tables"][
+                    :bs, :
+                ],
+                window_mask=self.graph_metadata["dllm_swa_mask"][:bs, :],
+                window_kv_lens=[],
+            )
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.swa_out_cache_loc_buf[:num_tokens]
@@ -712,6 +1019,19 @@ class AscendAttnBackend(AttentionBackend):
             )
             metadata.swa_mask[:bs, 0, :].copy_(mask)
             metadata.swa_mask[bs:, :, :].fill_(True)
+        if self.use_dllm_grouped_fia_v2:
+            compact_block_tables, compact_mask, compact_kv_lens = (
+                self._build_dllm_compact_swa_metadata(
+                    req_pool_indices[:bs],
+                    seq_lens_cpu[:bs],
+                )
+            )
+            full_group = metadata.dllm_fia_groups[DllmAttentionGroup.FULL]
+            window_group = metadata.dllm_fia_groups[DllmAttentionGroup.WINDOW]
+            window_group.block_tables.copy_(compact_block_tables)
+            window_group.atten_mask.copy_(compact_mask)
+            full_group.actual_seq_kvlen = seq_lens_cpu[:bs].int().tolist()
+            window_group.actual_seq_kvlen = compact_kv_lens
         metadata.block_tables[:bs, :max_seq_pages].copy_(
             self.req_to_token[req_pool_indices[:bs], :max_len][:, :: self.page_size]
             // self.page_size
@@ -731,6 +1051,8 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_mode = True
 
     def get_cuda_graph_seq_len_fill_value(self):
+        if self.use_dllm_grouped_fia_v2:
+            return self.dllm_block_size
         return 0
 
     def _generate_alibi_bias(
@@ -1850,6 +2172,34 @@ class AscendAttnBackend(AttentionBackend):
         if layer.qk_head_dim > 192:
             use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
             causal = layer.attn_type != AttentionType.ENCODER_ONLY
+            is_swa_layer = self._is_swa_layer(layer)
+            effective_sliding_window_size = (
+                self.dllm_logical_window_size
+                if (
+                    self.use_dllm_graph_attention
+                    and is_swa_layer
+                    and forward_batch.dllm_is_encoder is False
+                )
+                else layer.sliding_window_size
+            )
+            use_full_fia_layer = self._should_use_dllm_full_fia_v2(layer, is_swa_layer)
+            use_window_fia_layer = (
+                self.use_dllm_window_fia
+                and is_swa_layer
+                and layer.qk_head_dim == 256
+                and not causal
+            )
+            if (
+                self.use_dllm_window_fia
+                and is_swa_layer
+                and forward_batch.dllm_is_encoder is False
+                and not use_window_fia_layer
+            ):
+                raise RuntimeError(
+                    "requested DiffusionGemma Window FIA V2 for an unsupported "
+                    f"shape: layer={layer.layer_id}, head_dim={layer.qk_head_dim}, "
+                    f"causal={causal}"
+                )
 
             def _run_native_attention():
                 output = q.new_empty(
@@ -1868,11 +2218,9 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     enable_gqa=use_gqa,
                     causal=causal,
-                    sliding_window_size=layer.sliding_window_size,
+                    sliding_window_size=effective_sliding_window_size,
                     full_to_swa_mapping=(
-                        self.full_to_swa_index_mapping
-                        if self._is_swa_layer(layer)
-                        else None
+                        self.full_to_swa_index_mapping if is_swa_layer else None
                     ),
                 )
 
@@ -1895,6 +2243,22 @@ class AscendAttnBackend(AttentionBackend):
             compare_this_layer = compare_pfa_this_layer or compare_manual_this_layer
             if (
                 self.use_dllm_graph_attention
+                and forward_batch.dllm_is_encoder is True
+                and use_full_fia_layer
+            ):
+                attn_output = self.native_attn.run_fia_forward_dllm_extend_full(
+                    query,
+                    k_cache,
+                    v_cache,
+                    self.forward_metadata.block_tables,
+                    actual_seq_lengths_kv,
+                    list(forward_batch.extend_seq_lens_cpu),
+                    self.fia_mask,
+                    page_size=self.page_size,
+                    scaling=layer.scaling,
+                )
+            elif (
+                self.use_dllm_graph_attention
                 and (
                     self.graph_mode
                     or (
@@ -1903,31 +2267,102 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 )
             ) and forward_batch.dllm_is_encoder is False:
-                graph_attention_fn = (
-                    self.native_attn.run_sdpa_forward_dllm_graph_manual
-                    if compare_manual_this_layer
-                    else self.native_attn.run_sdpa_forward_dllm_graph
+                use_window_fia_v2 = (
+                    use_window_fia_layer and not compare_manual_this_layer
                 )
-                candidate_name = "manual" if compare_manual_this_layer else "pfa"
-                candidate_output = graph_attention_fn(
-                    query,
-                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
-                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-                    self.req_to_token_pool.req_to_token,
-                    forward_batch.req_pool_indices,
-                    forward_batch.seq_lens,
-                    block_size=self.dllm_block_size,
-                    max_context_len=self.dllm_graph_max_context_len,
-                    scaling=layer.scaling,
-                    enable_gqa=use_gqa,
-                    causal=causal,
-                    sliding_window_size=layer.sliding_window_size,
-                    full_to_swa_mapping=(
-                        self.full_to_swa_index_mapping
-                        if self._is_swa_layer(layer)
-                        else None
-                    ),
+                use_full_bnsd_fia = (
+                    use_full_fia_layer and not causal and not compare_manual_this_layer
                 )
+                if use_window_fia_v2:
+                    window_group = self.forward_metadata.dllm_fia_groups[
+                        DllmAttentionGroup.WINDOW
+                    ]
+                    if layer.layer_id not in self._dllm_window_backend_logged_layers:
+                        logger.debug(
+                            "[DG_WINDOW_ATTN_LAYER] layer=%s backend=fia_v2 "
+                            "page_size=%s pages=%s capacity=%s",
+                            layer.layer_id,
+                            self.page_size,
+                            self.dllm_swa_page_count,
+                            self.dllm_swa_kv_capacity,
+                        )
+                        self._dllm_window_backend_logged_layers.add(layer.layer_id)
+                    self._record_dllm_fia_capture_identity(
+                        layer.layer_id,
+                        DllmAttentionGroup.WINDOW,
+                    )
+                    candidate_name = "fia_v2_window"
+                    candidate_output = (
+                        self.native_attn.run_fia_forward_dllm_graph_window(
+                            query,
+                            k_cache,
+                            v_cache,
+                            window_group.block_tables,
+                            window_group.atten_mask,
+                            window_group.actual_seq_kvlen,
+                            canvas_size=self.dllm_block_size,
+                            page_size=self.page_size,
+                            scaling=layer.scaling,
+                        )
+                    )
+                elif use_full_bnsd_fia:
+                    full_group = self.forward_metadata.dllm_fia_groups[
+                        DllmAttentionGroup.FULL
+                    ]
+                    self._record_dllm_fia_capture_identity(
+                        layer.layer_id,
+                        DllmAttentionGroup.FULL,
+                    )
+                    candidate_name = "fia_v2_full"
+                    candidate_output = (
+                        self.native_attn.run_fia_v2_forward_dllm_graph_full(
+                            query,
+                            k_cache,
+                            v_cache,
+                            full_group.block_tables,
+                            full_group.actual_seq_kvlen,
+                            canvas_size=self.dllm_block_size,
+                            page_size=self.page_size,
+                            scaling=layer.scaling,
+                        )
+                    )
+                else:
+                    graph_attention_fn = (
+                        self.native_attn.run_sdpa_forward_dllm_graph_manual
+                        if compare_manual_this_layer
+                        else self.native_attn.run_sdpa_forward_dllm_graph
+                    )
+                    candidate_name = "manual" if compare_manual_this_layer else "pfa"
+                    if (
+                        is_swa_layer
+                        and layer.layer_id
+                        not in self._dllm_window_backend_logged_layers
+                    ):
+                        logger.debug(
+                            "[DG_WINDOW_ATTN_LAYER] layer=%s backend=%s "
+                            "window_capacity=%s",
+                            layer.layer_id,
+                            candidate_name,
+                            effective_sliding_window_size + self.dllm_block_size,
+                        )
+                        self._dllm_window_backend_logged_layers.add(layer.layer_id)
+                    candidate_output = graph_attention_fn(
+                        query,
+                        k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                        v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                        self.req_to_token_pool.req_to_token,
+                        forward_batch.req_pool_indices,
+                        forward_batch.seq_lens,
+                        block_size=self.dllm_block_size,
+                        max_context_len=self.dllm_graph_max_context_len,
+                        scaling=layer.scaling,
+                        enable_gqa=use_gqa,
+                        causal=causal,
+                        sliding_window_size=effective_sliding_window_size,
+                        full_to_swa_mapping=(
+                            self.full_to_swa_index_mapping if is_swa_layer else None
+                        ),
+                    )
                 if compare_this_layer:
                     native_output = _run_native_attention()
                     candidate_float = candidate_output.float()

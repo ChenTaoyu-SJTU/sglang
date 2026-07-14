@@ -111,6 +111,11 @@ class NPUGraphRunner(DecodeCudaGraphRunner):
         self.model_runner = model_runner
         self._init_arch_map()
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        self.use_dllm_window_fia = (
+            self.is_dllm
+            and os.getenv("SGLANG_DG_WINDOW_ATTN_BACKEND", "pfa").lower() == "fia_v2"
+        )
+        self.use_dllm_grouped_fia_v2 = self.use_dllm_window_fia
         self.if_use_v2 = any(
             arch
             in ("MiMoV2ForCausalLM", "MiMoV2FlashForCausalLM", "Step3p5ForCausalLM")
@@ -174,6 +179,46 @@ class NPUGraphRunner(DecodeCudaGraphRunner):
         self.graphs[self.bs].update(
             cpu_update_input=[{self.update_attr_name: seq_lens}]
         )
+
+    def _replay_with_seq_lens_update(self, graph_key, forward_batch):
+        seq_len_fill_value = getattr(self, "seq_len_fill_value", 0)
+        if forward_batch.forward_mode.is_target_verify():
+            seq_lens_cpu = forward_batch.seq_lens.cpu() + self.num_tokens_per_bs
+            seq_lens = seq_lens_cpu.tolist() + [seq_len_fill_value] * (
+                self.bs - self.raw_bs
+            )
+        else:
+            seq_lens = forward_batch.seq_lens.cpu().tolist() + [seq_len_fill_value] * (
+                self.bs - self.raw_bs
+            )
+        if getattr(self, "use_dllm_grouped_fia_v2", False):
+            attn_backend = self.attn_backend
+            if not hasattr(attn_backend, "get_dllm_fia_group_kv_lens"):
+                raise RuntimeError(
+                    "Grouped dLLM FIA V2 replay requires the direct Ascend "
+                    "attention backend captured for this graph"
+                )
+            group_kv_lens = attn_backend.get_dllm_fia_group_kv_lens()
+            cpu_update_input = self.backend.build_dllm_cpu_update_input(
+                graph_key,
+                group_kv_lens,
+            )
+            return self.backend.replay_with_input_update(
+                graph_key,
+                seq_lens=None,
+                cpu_update_input=cpu_update_input,
+            )
+        return self.backend.replay_with_input_update(
+            graph_key,
+            seq_lens=seq_lens,
+            attr_name=self._get_update_attr_name(),
+            attr_type=self._get_update_attr_type(),
+        )
+
+    def _replay_dllm_graph(self, graph_key, forward_batch):
+        if self.use_dllm_grouped_fia_v2:
+            return self._replay_with_seq_lens_update(graph_key, forward_batch)
+        return self.backend.replay(graph_key, forward_batch)
 
     def _cache_loc_dtype(self):
         return torch.int32
@@ -245,26 +290,12 @@ class NPUGraphRunner(DecodeCudaGraphRunner):
         graph_key = self._replay_graph_key
 
         if self.use_dllm_self_conditioning_graphs:
-            # Graph-safe large-head dLLM attention reads the static device
-            # seq_lens buffer directly; it has no CPU attr for NPUGraph.update.
-            output = self.backend.replay(graph_key, forward_batch)
+            output = self._replay_dllm_graph(graph_key, forward_batch)
         elif not (
             is_deepseek_dsa(self.model_runner.model_config.hf_config)
             or is_deepseek_v4(self.model_runner.model_config.hf_config)
         ):
-            if forward_batch.forward_mode.is_target_verify():
-                seq_lens_cpu = forward_batch.seq_lens.cpu() + self.num_tokens_per_bs
-                seq_lens = seq_lens_cpu.tolist() + [0] * (self.bs - self.raw_bs)
-            else:
-                seq_lens = forward_batch.seq_lens.cpu().tolist() + [0] * (
-                    self.bs - self.raw_bs
-                )
-            output = self.backend.replay_with_input_update(
-                graph_key,
-                seq_lens=seq_lens,
-                attr_name=self._get_update_attr_name(),
-                attr_type=self._get_update_attr_type(),
-            )
+            output = self._replay_with_seq_lens_update(graph_key, forward_batch)
         else:
             output = self.backend.replay(graph_key, forward_batch)
 

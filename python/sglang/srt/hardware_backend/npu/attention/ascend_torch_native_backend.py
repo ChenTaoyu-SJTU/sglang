@@ -12,6 +12,42 @@ class AscendTorchNativeAttnBackend:
         pass
 
     @staticmethod
+    def _build_dllm_graph_kv_layout(
+        *,
+        seq_lens: torch.Tensor,
+        block_size: int,
+        max_context_len: int,
+        sliding_window_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build fixed-shape logical and safe positions for graph KV gather."""
+        if sliding_window_size is not None and sliding_window_size > -1:
+            kv_capacity = min(
+                max_context_len,
+                sliding_window_size + block_size,
+            )
+            start_positions = torch.clamp(
+                seq_lens - block_size - sliding_window_size,
+                min=0,
+            )
+        else:
+            kv_capacity = max_context_len
+            start_positions = torch.zeros_like(seq_lens)
+
+        offsets = torch.arange(
+            kv_capacity,
+            device=seq_lens.device,
+            dtype=seq_lens.dtype,
+        )
+        key_positions = start_positions[:, None] + offsets[None, :]
+        valid_positions = key_positions < seq_lens[:, None]
+        safe_key_positions = torch.where(
+            valid_positions,
+            key_positions,
+            torch.zeros_like(key_positions),
+        )
+        return key_positions, valid_positions, safe_key_positions
+
+    @staticmethod
     def _build_dllm_graph_attention_mask(
         *,
         seq_lens: torch.Tensor,
@@ -19,23 +55,32 @@ class AscendTorchNativeAttnBackend:
         max_context_len: int,
         sliding_window_size: int,
         causal: bool,
+        key_positions: Optional[torch.Tensor] = None,
+        valid_positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Build a fixed-shape mask matching eager dLLM native attention."""
         device = seq_lens.device
-        key_positions = torch.arange(
-            max_context_len, device=device, dtype=seq_lens.dtype
-        )
+        if key_positions is None:
+            key_positions = torch.arange(
+                max_context_len,
+                device=device,
+                dtype=seq_lens.dtype,
+            )[None, :].expand(seq_lens.shape[0], -1)
+        if valid_positions is None:
+            valid_positions = key_positions < seq_lens[:, None]
+
         if causal:
             query_offsets = torch.arange(
                 block_size, device=device, dtype=seq_lens.dtype
             )
             query_positions = seq_lens[:, None] - block_size + query_offsets[None, :]
-            mask = key_positions[None, None, :] > query_positions[:, :, None]
+            mask = key_positions[:, None, :] > query_positions[:, :, None]
         else:
             # DiffusionGemma canvas attention is bidirectional: every canvas
             # query can see the complete current canvas, but not the padded tail.
-            mask = key_positions[None, None, :] >= seq_lens[:, None, None]
-            mask = mask.expand(-1, block_size, -1)
+            mask = (~valid_positions)[:, None, :].expand(-1, block_size, -1)
+
+        mask = mask | (~valid_positions)[:, None, :]
 
         if sliding_window_size is not None and sliding_window_size > -1:
             prefix_lens = seq_lens - block_size
@@ -43,8 +88,236 @@ class AscendTorchNativeAttnBackend:
                 prefix_lens - sliding_window_size,
                 min=0,
             )
-            mask = mask | (key_positions[None, None, :] < lower_bound[:, None, None])
+            mask = mask | (key_positions[:, None, :] < lower_bound[:, None, None])
         return mask[:, None, :, :].contiguous()
+
+    def _prepare_dllm_graph_kv(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        block_size: int,
+        max_context_len: int,
+        causal: bool,
+        sliding_window_size: int,
+        full_to_swa_mapping: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Gather fixed-shape graph KV and build its matching attention mask."""
+        flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
+        flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
+        key_positions, valid_positions, safe_key_positions = (
+            self._build_dllm_graph_kv_layout(
+                seq_lens=seq_lens,
+                block_size=block_size,
+                max_context_len=max_context_len,
+                sliding_window_size=sliding_window_size,
+            )
+        )
+        token_indices = req_to_token[
+            req_pool_indices[:, None],
+            safe_key_positions,
+        ].clamp(min=0)
+        if full_to_swa_mapping is not None:
+            token_indices = full_to_swa_mapping[token_indices]
+        token_indices = torch.where(
+            valid_positions,
+            token_indices,
+            torch.zeros_like(token_indices),
+        ).clamp(
+            min=0,
+            max=flat_k_cache.shape[0] - 1,
+        )
+        key = flat_k_cache[token_indices]
+        value = flat_v_cache[token_indices]
+        mask = self._build_dllm_graph_attention_mask(
+            seq_lens=seq_lens,
+            block_size=block_size,
+            max_context_len=max_context_len,
+            sliding_window_size=sliding_window_size,
+            causal=causal,
+            key_positions=key_positions,
+            valid_positions=valid_positions,
+        )
+        return key, value, mask, key_positions.shape[1]
+
+    def run_fia_v2_forward_dllm_graph_full(
+        self,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        actual_seq_kvlen: list[int],
+        *,
+        canvas_size: int,
+        page_size: int,
+        scaling: float,
+    ) -> torch.Tensor:
+        """Run full bidirectional dLLM attention with paged FIA V2."""
+        import torch_npu
+
+        bs = block_table.shape[0]
+        query = query.view(
+            bs,
+            canvas_size,
+            query.shape[-2],
+            query.shape[-1],
+        ).contiguous()
+        kv_heads = k_cache.shape[-2]
+        key = k_cache.view(
+            -1,
+            page_size,
+            kv_heads * k_cache.shape[-1],
+        )
+        value = v_cache.view(
+            -1,
+            page_size,
+            v_cache.shape[-2] * v_cache.shape[-1],
+        )
+
+        output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+            query=query,
+            key=key,
+            value=value,
+            num_query_heads=query.shape[-2],
+            num_key_value_heads=kv_heads,
+            input_layout="BSND",
+            block_table=block_table,
+            block_size=page_size,
+            actual_seq_qlen=[canvas_size] * bs,
+            actual_seq_kvlen=actual_seq_kvlen,
+            atten_mask=None,
+            sparse_mode=0,
+            softmax_scale=scaling,
+            inner_precise=2,
+        )
+        return output.view(-1, output.shape[-2], output.shape[-1])
+
+    def run_fia_forward_dllm_graph_window(
+        self,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        atten_mask: torch.Tensor,
+        actual_seq_kvlen: list[int],
+        *,
+        canvas_size: int,
+        page_size: int,
+        scaling: float,
+    ) -> torch.Tensor:
+        """Run exact bidirectional dLLM window attention with paged FIA V2."""
+        import torch_npu
+
+        bs = block_table.shape[0]
+        query = query.view(
+            bs,
+            canvas_size,
+            query.shape[-2],
+            query.shape[-1],
+        ).contiguous()
+        kv_heads = k_cache.shape[-2]
+        key = k_cache.view(
+            -1,
+            page_size,
+            kv_heads * k_cache.shape[-1],
+        )
+        value = v_cache.view(
+            -1,
+            page_size,
+            v_cache.shape[-2] * v_cache.shape[-1],
+        )
+
+        output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+            query=query,
+            key=key,
+            value=value,
+            num_query_heads=query.shape[-2],
+            num_key_value_heads=kv_heads,
+            input_layout="BSND",
+            block_table=block_table,
+            block_size=page_size,
+            actual_seq_qlen=[canvas_size] * bs,
+            actual_seq_kvlen=actual_seq_kvlen,
+            atten_mask=atten_mask,
+            sparse_mode=0,
+            softmax_scale=scaling,
+            inner_precise=2,
+        )
+        return output.view(-1, output.shape[-2], output.shape[-1])
+
+    def run_fia_forward_dllm_extend_full(
+        self,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        actual_seq_lengths_kv: list[int],
+        extend_seq_lengths: list[int],
+        atten_mask: torch.Tensor,
+        *,
+        page_size: int,
+        scaling: float,
+    ) -> torch.Tensor:
+        """Run causal dLLM extend attention without an O(sequence^2) buffer."""
+        import torch_npu
+
+        if len(actual_seq_lengths_kv) != len(extend_seq_lengths):
+            raise ValueError(
+                "actual_seq_lengths_kv and extend_seq_lengths must have the "
+                "same batch size"
+            )
+
+        kv_heads = k_cache.shape[-2]
+        key = k_cache.view(
+            -1,
+            page_size,
+            kv_heads * k_cache.shape[-1],
+        )
+        value = v_cache.view(
+            -1,
+            page_size,
+            v_cache.shape[-2] * v_cache.shape[-1],
+        )
+        output = query.new_empty(
+            query.shape[0],
+            query.shape[1],
+            v_cache.shape[-1],
+        )
+
+        query_offset = 0
+        for seq_idx, (query_length, kv_length) in enumerate(
+            zip(extend_seq_lengths, actual_seq_lengths_kv, strict=True)
+        ):
+            if query_length == 0:
+                continue
+            query_slice = query[query_offset : query_offset + query_length].unsqueeze(0)
+            result, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                query=query_slice,
+                key=key,
+                value=value,
+                num_query_heads=query.shape[1],
+                num_key_value_heads=kv_heads,
+                input_layout="BSND",
+                block_table=block_table[seq_idx : seq_idx + 1],
+                block_size=page_size,
+                actual_seq_qlen=[query_length],
+                actual_seq_kvlen=[kv_length],
+                atten_mask=atten_mask.unsqueeze(0),
+                sparse_mode=3,
+                softmax_scale=scaling,
+            )
+            output[query_offset : query_offset + query_length] = result[0]
+            query_offset += query_length
+
+        if query_offset != query.shape[0]:
+            raise ValueError(
+                f"extend query lengths sum to {query_offset}, "
+                f"but query contains {query.shape[0]} tokens"
+            )
+        return output
 
     def run_sdpa_forward_dllm_graph(
         self,
@@ -68,53 +341,23 @@ class AscendTorchNativeAttnBackend:
 
         bs = seq_lens.shape[0]
         query = query.view(bs, block_size, query.shape[-2], query.shape[-1])
-        flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
-        flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
-        key_positions = torch.arange(
-            max_context_len,
-            device=seq_lens.device,
-            dtype=seq_lens.dtype,
-        )
-        valid_positions = key_positions[None, :] < seq_lens[:, None]
-        if sliding_window_size is not None and sliding_window_size > -1:
-            lower_bound = torch.clamp(
-                seq_lens - block_size - sliding_window_size,
-                min=0,
-            )
-            valid_positions = valid_positions & (
-                key_positions[None, :] >= lower_bound[:, None]
-            )
-        token_indices = req_to_token[req_pool_indices, :max_context_len]
-        token_indices = torch.where(
-            valid_positions,
-            token_indices,
-            torch.zeros_like(token_indices),
-        ).clamp(min=0)
-        if full_to_swa_mapping is not None:
-            token_indices = full_to_swa_mapping[token_indices]
-            token_indices = torch.where(
-                valid_positions,
-                token_indices,
-                torch.zeros_like(token_indices),
-            )
-        token_indices = token_indices.clamp(
-            min=0,
-            max=flat_k_cache.shape[0] - 1,
-        )
-        key = flat_k_cache[token_indices].contiguous()
-        value = flat_v_cache[token_indices].contiguous()
-        mask = self._build_dllm_graph_attention_mask(
-            seq_lens=seq_lens,
+        key, value, mask, kv_capacity = self._prepare_dllm_graph_kv(
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
             block_size=block_size,
             max_context_len=max_context_len,
-            sliding_window_size=sliding_window_size,
             causal=causal,
+            sliding_window_size=sliding_window_size,
+            full_to_swa_mapping=full_to_swa_mapping,
         )
 
         output = torch_npu.npu_prompt_flash_attention(
             query.contiguous(),
-            key,
-            value,
+            key.contiguous(),
+            value.contiguous(),
             atten_mask=mask,
             num_heads=query.shape[-2],
             num_key_value_heads=(key.shape[-2] if enable_gqa else 0),
@@ -123,8 +366,8 @@ class AscendTorchNativeAttnBackend:
             # DiffusionGemma denoises a whole canvas bidirectionally. PFA's
             # sparse_mode=0 defaults next_tokens to zero, which otherwise
             # imposes an implicit causal window despite the full mask above.
-            pre_tokens=max_context_len,
-            next_tokens=max_context_len,
+            pre_tokens=kv_capacity,
+            next_tokens=kv_capacity,
             sparse_mode=0,
         )
         return output.view(-1, output.shape[-2], output.shape[-1])
@@ -149,47 +392,17 @@ class AscendTorchNativeAttnBackend:
         """Graph-safe fixed-capacity equivalent of eager manual attention."""
         bs = seq_lens.shape[0]
         query = query.view(bs, block_size, query.shape[-2], query.shape[-1])
-        flat_k_cache = k_cache.reshape(-1, k_cache.shape[-2], k_cache.shape[-1])
-        flat_v_cache = v_cache.reshape(-1, v_cache.shape[-2], v_cache.shape[-1])
-        key_positions = torch.arange(
-            max_context_len,
-            device=seq_lens.device,
-            dtype=seq_lens.dtype,
-        )
-        valid_positions = key_positions[None, :] < seq_lens[:, None]
-        if sliding_window_size is not None and sliding_window_size > -1:
-            lower_bound = torch.clamp(
-                seq_lens - block_size - sliding_window_size,
-                min=0,
-            )
-            valid_positions = valid_positions & (
-                key_positions[None, :] >= lower_bound[:, None]
-            )
-        token_indices = req_to_token[req_pool_indices, :max_context_len]
-        token_indices = torch.where(
-            valid_positions,
-            token_indices,
-            torch.zeros_like(token_indices),
-        ).clamp(min=0)
-        if full_to_swa_mapping is not None:
-            token_indices = full_to_swa_mapping[token_indices]
-            token_indices = torch.where(
-                valid_positions,
-                token_indices,
-                torch.zeros_like(token_indices),
-            )
-        token_indices = token_indices.clamp(
-            min=0,
-            max=flat_k_cache.shape[0] - 1,
-        )
-        key = flat_k_cache[token_indices]
-        value = flat_v_cache[token_indices]
-        mask = self._build_dllm_graph_attention_mask(
-            seq_lens=seq_lens,
+        key, value, mask, _ = self._prepare_dllm_graph_kv(
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
             block_size=block_size,
             max_context_len=max_context_len,
-            sliding_window_size=sliding_window_size,
             causal=causal,
+            sliding_window_size=sliding_window_size,
+            full_to_swa_mapping=full_to_swa_mapping,
         )
 
         query = query.permute(0, 2, 1, 3)
