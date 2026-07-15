@@ -349,6 +349,7 @@ class TestDllmCudaGraphVariants(unittest.TestCase):
         algorithm._generator = None
         algorithm.block_size = 2
         algorithm.max_denoising_steps = 1
+        algorithm.fixed_denoising_steps = None
         algorithm.t_min = 0.4
         algorithm.t_max = 0.8
         algorithm.entropy_bound = 0.1
@@ -404,6 +405,547 @@ class TestDllmCudaGraphVariants(unittest.TestCase):
         self.assertIn("sampler_ms=60.000", step_line)
         self.assertIn("total_step_ms=100.000", step_line)
         self.assertIn("sampler_mean_ms=60.000", canvas_line)
+
+
+class TestGemma4RenoiseFixedDenoisingSteps(unittest.TestCase):
+    @staticmethod
+    def _algorithm(algorithm_config):
+        from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise
+        from sglang.srt.dllm.config import DllmConfig
+
+        config = DllmConfig(
+            algorithm="Gemma4Renoise",
+            algorithm_config=algorithm_config,
+            block_size=2,
+            mask_id=-1,
+            max_running_requests=2,
+            is_uniform=True,
+        )
+        algorithm = Gemma4Renoise(config)
+        algorithm._step_timing_enabled = False
+        algorithm.vocab_size = 4
+        return algorithm
+
+    @staticmethod
+    def _targets(step_count):
+        patterns = (
+            torch.tensor([[0, 0], [1, 1]]),
+            torch.tensor([[2, 2], [3, 3]]),
+            torch.tensor([[3, 3], [2, 2]]),
+            torch.tensor([[1, 1], [0, 0]]),
+        )
+        return list(patterns[:step_count])
+
+    @staticmethod
+    def _run(algorithm, targets, stop_result):
+        forward_batch = SimpleNamespace(
+            dllm_is_encoder=False,
+            dllm_self_conditioning_logits=None,
+            batch_size=2,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+        )
+        model_runner = SimpleNamespace(call_count=0)
+
+        def forward(_forward_batch, pp_proxy_tensors=None):
+            target = targets[model_runner.call_count]
+            model_runner.call_count += 1
+            logits = torch.full((2, 2, 4), -10.0)
+            logits.scatter_(2, target.unsqueeze(-1), 10.0)
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(full_logits=logits.view(4, 4)),
+                can_run_graph=True,
+            )
+
+        model_runner.forward = forward
+        algorithm._stop = MagicMock(return_value=stop_result)
+        tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        with patch(
+            "sglang.srt.dllm.algorithm.gemma4_renoise.get_tp_group",
+            return_value=tp_group,
+        ):
+            _, next_token_ids, _ = algorithm.run(model_runner, forward_batch)
+        return model_runner.call_count, torch.stack(next_token_ids)
+
+    def test_fixed_mode_runs_exact_steps_without_stopping_or_freezing(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 3, "seed": 7})
+        targets = self._targets(3)
+
+        call_count, next_token_ids = self._run(
+            algorithm,
+            targets,
+            torch.ones(2, dtype=torch.bool),
+        )
+
+        self.assertEqual(call_count, 3)
+        algorithm._stop.assert_not_called()
+        self.assertTrue(torch.equal(next_token_ids, targets[-1]))
+
+    def test_adaptive_mode_still_stops_early(self):
+        algorithm = self._algorithm({"max_denoising_steps": 4, "seed": 7})
+        targets = self._targets(4)
+
+        call_count, next_token_ids = self._run(
+            algorithm,
+            targets,
+            torch.ones(2, dtype=torch.bool),
+        )
+
+        self.assertEqual(call_count, 1)
+        algorithm._stop.assert_called_once()
+        self.assertTrue(torch.equal(next_token_ids, targets[0]))
+
+    def test_invalid_fixed_steps_are_rejected(self):
+        for value in (0, -1, True, 1.5, "14"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "fixed_denoising_steps must be a positive integer",
+                ):
+                    self._algorithm({"fixed_denoising_steps": value})
+
+    def test_conflicting_step_limits_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            self._algorithm(
+                {
+                    "fixed_denoising_steps": 14,
+                    "max_denoising_steps": 13,
+                }
+            )
+
+    def test_matching_step_limits_are_accepted(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 14,
+                "max_denoising_steps": 14,
+            }
+        )
+
+        self.assertEqual(algorithm.fixed_denoising_steps, 14)
+        self.assertEqual(algorithm.max_denoising_steps, 14)
+
+    def test_sampler_tensor_core_is_seed_reproducible(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        full_logits = torch.tensor(
+            [
+                [4.0, 3.0, 2.0, 1.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [3.0, 1.0, 4.0, 2.0],
+                [2.0, 4.0, 1.0, 3.0],
+            ]
+        )
+
+        first_gen = torch.Generator().manual_seed(1234)
+        first = algorithm._sampler_tensor_step(full_logits, 0.8, 2, 2, first_gen)
+        second_gen = torch.Generator().manual_seed(1234)
+        second = algorithm._sampler_tensor_step(full_logits, 0.8, 2, 2, second_gen)
+
+        for first_tensor, second_tensor in zip(first, second):
+            self.assertTrue(torch.equal(first_tensor, second_tensor))
+
+    def test_exponential_race_is_seed_reproducible(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "exponential_race",
+            }
+        )
+        full_logits = torch.tensor(
+            [
+                [4.0, 3.0, 2.0, 1.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [3.0, 1.0, 4.0, 2.0],
+                [2.0, 4.0, 1.0, 3.0],
+            ]
+        )
+
+        first_gen = torch.Generator().manual_seed(1234)
+        first = algorithm._sampler_tensor_step(full_logits, 0.8, 2, 2, first_gen)
+        second_gen = torch.Generator().manual_seed(1234)
+        second = algorithm._sampler_tensor_step(full_logits, 0.8, 2, 2, second_gen)
+
+        for first_tensor, second_tensor in zip(first, second):
+            self.assertTrue(torch.equal(first_tensor, second_tensor))
+
+    def test_inplace_multinomial_entropy_matches_reference(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        full_logits = torch.tensor(
+            [
+                [7.0, 1.0, -2.0, 0.5],
+                [-3.0, 2.0, 5.0, 1.0],
+                [0.25, -0.5, 0.75, 1.25],
+                [4.0, 4.0, -4.0, -4.0],
+            ],
+            dtype=torch.float32,
+        )
+        temperature = 0.7
+
+        _, actual_argmax, self_cond, actual_entropy = algorithm._sampler_tensor_step(
+            full_logits,
+            temperature,
+            2,
+            2,
+            torch.Generator().manual_seed(9),
+        )
+        scaled = (full_logits / temperature).view(2, 2, -1)
+        reference_log_probs = torch.log_softmax(scaled, dim=-1)
+        reference_entropy = -torch.sum(
+            reference_log_probs.exp() * reference_log_probs, dim=-1
+        )
+
+        self.assertTrue(torch.equal(actual_argmax, torch.argmax(scaled, dim=-1)))
+        self.assertTrue(torch.equal(self_cond, scaled.view(4, 4)))
+        torch.testing.assert_close(
+            actual_entropy,
+            reference_entropy,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+    def test_exponential_race_entropy_and_self_conditioning_match_reference(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "exponential_race",
+            }
+        )
+        full_logits = torch.tensor(
+            [
+                [7.0, 1.0, -2.0, 0.5],
+                [-3.0, 2.0, 5.0, 1.0],
+                [0.25, -0.5, 0.75, 1.25],
+                [4.0, 4.0, -4.0, -4.0],
+            ],
+            dtype=torch.float32,
+        )
+        temperature = 0.7
+
+        _, actual_argmax, self_cond, actual_entropy = algorithm._sampler_tensor_step(
+            full_logits,
+            temperature,
+            2,
+            2,
+            torch.Generator().manual_seed(9),
+        )
+        scaled = (full_logits / temperature).view(2, 2, -1)
+        reference_log_probs = torch.log_softmax(scaled, dim=-1)
+        reference_probs = reference_log_probs.exp()
+        reference_entropy = -torch.sum(reference_probs * reference_log_probs, dim=-1)
+
+        self.assertTrue(torch.equal(actual_argmax, torch.argmax(scaled, dim=-1)))
+        self.assertTrue(torch.equal(self_cond, scaled.view(4, 4)))
+        torch.testing.assert_close(
+            actual_entropy,
+            reference_entropy,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_exponential_race_matches_categorical_distribution(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "exponential_race",
+            }
+        )
+        rows = 20000
+        logits = torch.tensor([1.5, 0.5, -0.5, -1.5]).repeat(rows, 1)
+        sampled, _, _, _ = algorithm._sampler_tensor_step(
+            logits,
+            1.0,
+            rows,
+            1,
+            torch.Generator().manual_seed(2026),
+        )
+        frequencies = torch.bincount(sampled.view(-1), minlength=4) / rows
+        expected = torch.softmax(logits[0], dim=-1)
+
+        torch.testing.assert_close(
+            frequencies,
+            expected,
+            rtol=0.0,
+            atol=0.015,
+        )
+
+    def test_sampler_backend_default_env_override_and_validation(self):
+        default_algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        self.assertEqual(default_algorithm.sampler_backend, "multinomial")
+
+        with patch.dict(
+            "os.environ",
+            {"SGLANG_DG_SAMPLER_BACKEND": "exponential_race"},
+        ):
+            overridden = self._algorithm(
+                {
+                    "fixed_denoising_steps": 2,
+                    "sampler_backend": "multinomial",
+                }
+            )
+        self.assertEqual(overridden.sampler_backend, "exponential_race")
+
+        with patch.dict(
+            "os.environ",
+            {"SGLANG_DG_SAMPLER_BACKEND": "fused_cdf"},
+        ):
+            fused = self._algorithm({"fixed_denoising_steps": 2})
+        self.assertEqual(fused.sampler_backend, "fused_cdf")
+
+        with self.assertRaisesRegex(ValueError, "sampler_backend"):
+            self._algorithm(
+                {
+                    "fixed_denoising_steps": 2,
+                    "sampler_backend": "unsupported",
+                }
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, "fused_cdf sampler currently requires fixed_denoising_steps"
+        ):
+            self._algorithm(
+                {
+                    "max_denoising_steps": 2,
+                    "sampler_backend": "fused_cdf",
+                }
+            )
+
+    def test_sampler_graph_key_separates_backends(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        logits = torch.zeros((4, 4))
+        multinomial_key = algorithm._sampler_graph_key(logits, 2, 2)
+        algorithm.sampler_backend = "exponential_race"
+        exponential_key = algorithm._sampler_graph_key(logits, 2, 2)
+
+        self.assertNotEqual(multinomial_key, exponential_key)
+
+    def test_sampler_graph_key_includes_stride(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        storage = torch.zeros(4)
+        row_major = storage.as_strided((2, 2), (2, 1))
+        column_major = storage.as_strided((2, 2), (1, 2))
+
+        self.assertEqual(row_major.data_ptr(), column_major.data_ptr())
+        self.assertNotEqual(
+            algorithm._sampler_graph_key(row_major, 1, 2),
+            algorithm._sampler_graph_key(column_major, 1, 2),
+        )
+
+    def test_sampler_graph_rejects_a_third_pointer_for_one_shape(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        key = algorithm._sampler_graph_key(torch.zeros((4, 4)), 2, 2)
+        shape_key = key[:-1]
+        algorithm._sampler_graph_entries = {
+            (*shape_key, 101): object(),
+            (*shape_key, 202): object(),
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "more than two logits buffers"):
+            algorithm._validate_new_sampler_graph_key((*shape_key, 303))
+
+    def test_sampler_graph_workspace_budget_is_enforced(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 2})
+        algorithm._sampler_graph_workspace_budget_bytes = 100
+        algorithm._sampler_graph_workspace_bytes = 80
+
+        algorithm._check_sampler_graph_workspace_budget(20)
+        with self.assertRaisesRegex(RuntimeError, "workspace budget exceeded"):
+            algorithm._check_sampler_graph_workspace_budget(21)
+
+    def test_invalid_sampler_graph_workspace_budget_is_rejected(self):
+        for value in (0, -1, False, 1.5, "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "sampler_graph_max_workspace_bytes must be a positive integer",
+                ):
+                    self._algorithm(
+                        {
+                            "fixed_denoising_steps": 2,
+                            "sampler_graph_max_workspace_bytes": value,
+                        }
+                    )
+
+    def test_fused_sampler_seed_sequence_is_reproducible_and_advances(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "fused_cdf",
+            }
+        )
+        algorithm._fused_sampler_base_seed = 1234
+        algorithm._fused_sampler_invocation = 0
+        first = [algorithm._next_fused_sampler_seed() for _ in range(4)]
+        algorithm._fused_sampler_invocation = 0
+        repeated = [algorithm._next_fused_sampler_seed() for _ in range(4)]
+
+        self.assertEqual(first, repeated)
+        self.assertEqual(len(set(first)), len(first))
+        self.assertTrue(all(0 <= seed <= 0xFFFFFFFF for seed in first))
+
+    def test_fused_workspace_adapter_preserves_output_contract(self):
+        from sglang.srt.dllm.ops.fused_entropy_cdf_sampler_npu import (
+            SamplerOutput,
+        )
+
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "fused_cdf",
+            }
+        )
+        full_logits = torch.zeros((4, 4), dtype=torch.float32)
+        scaled = torch.arange(16, dtype=torch.float32).view(4, 4)
+        entropy = torch.arange(4, dtype=torch.float32)
+        sampled = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+        argmax = torch.tensor([3, 2, 1, 0], dtype=torch.int64)
+        workspace = SimpleNamespace(
+            run=MagicMock(
+                return_value=SamplerOutput(
+                    scaled,
+                    entropy,
+                    argmax,
+                    sampled,
+                )
+            )
+        )
+        generator = torch.Generator().manual_seed(7)
+        current = torch.tensor([[9, 8], [7, 6]], dtype=torch.int64)
+        algorithm._renoise = MagicMock(return_value=current)
+
+        actual = algorithm._sampler_tensor_step_fused_cdf_workspace(
+            full_logits,
+            2,
+            2,
+            generator,
+            workspace,
+        )
+
+        self.assertIs(actual[0], current)
+        self.assertTrue(torch.equal(actual[1], argmax.view(2, 2)))
+        self.assertIs(actual[2], scaled)
+        self.assertTrue(torch.equal(actual[3], entropy.view(2, 2)))
+        algorithm._renoise.assert_called_once()
+        renoise_args = algorithm._renoise.call_args.args
+        self.assertTrue(torch.equal(renoise_args[0], sampled.view(2, 2)))
+        self.assertTrue(torch.equal(renoise_args[1], entropy.view(2, 2)))
+        self.assertIs(renoise_args[2], generator)
+
+    def test_stop_history_does_not_alias_mutable_argmax(self):
+        algorithm = self._algorithm({"max_denoising_steps": 2})
+        history = []
+        argmax = torch.tensor([[1, 2]], dtype=torch.int64)
+
+        algorithm._stop(history, argmax, torch.ones((1, 2)))
+        argmax.zero_()
+
+        self.assertTrue(torch.equal(history[0], torch.tensor([[1, 2]])))
+
+    def test_fused_eager_sampler_rejects_non_npu_logits(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "sampler_backend": "fused_cdf",
+            }
+        )
+        with self.assertRaisesRegex(RuntimeError, "FP32 logits on an NPU"):
+            algorithm._sampler_tensor_step_fused_cdf_eager(
+                torch.zeros((4, 4), dtype=torch.float32),
+                0.8,
+                2,
+                2,
+                torch.Generator().manual_seed(7),
+            )
+
+    def test_sampler_graph_gate_requires_npu_fixed_mode(self):
+        fixed = self._algorithm({"fixed_denoising_steps": 2})
+        adaptive = self._algorithm({"max_denoising_steps": 2})
+
+        self.assertTrue(fixed._should_use_sampler_graph(SimpleNamespace(type="npu")))
+        self.assertFalse(fixed._should_use_sampler_graph(SimpleNamespace(type="cpu")))
+        self.assertFalse(
+            adaptive._should_use_sampler_graph(SimpleNamespace(type="npu"))
+        )
+
+    def test_sampler_graph_can_be_disabled_by_algorithm_config(self):
+        algorithm = self._algorithm(
+            {
+                "fixed_denoising_steps": 2,
+                "enable_sampler_graph": False,
+            }
+        )
+
+        self.assertFalse(
+            algorithm._should_use_sampler_graph(SimpleNamespace(type="npu"))
+        )
+
+    def test_eager_model_output_never_enters_sampler_graph(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 1, "seed": 7})
+        algorithm._generator = torch.Generator().manual_seed(7)
+        algorithm._should_use_sampler_graph = MagicMock(return_value=True)
+        algorithm._run_sampler_graph = MagicMock()
+        current = torch.tensor([[0, 1], [2, 3]], dtype=torch.int64)
+        argmax = torch.tensor([[1, 0], [3, 2]], dtype=torch.int64)
+        logits = torch.zeros((4, 4), dtype=torch.float32)
+        entropy = torch.ones((2, 2), dtype=torch.float32)
+        algorithm._sampler_tensor_step = MagicMock(
+            return_value=(current, argmax, logits, entropy)
+        )
+        forward_batch = SimpleNamespace(
+            dllm_is_encoder=False,
+            dllm_self_conditioning_logits=None,
+            batch_size=2,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+        )
+        output = SimpleNamespace(
+            logits_output=SimpleNamespace(full_logits=logits),
+            can_run_graph=False,
+        )
+        model_runner = SimpleNamespace(
+            forward=lambda _forward_batch, pp_proxy_tensors=None: output
+        )
+
+        with patch(
+            "sglang.srt.dllm.algorithm.gemma4_renoise.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, rank_in_group=0),
+        ):
+            algorithm.run(model_runner, forward_batch)
+
+        algorithm._run_sampler_graph.assert_not_called()
+        algorithm._sampler_tensor_step.assert_called_once()
+
+    def test_sampler_graph_replay_failure_is_fail_fast(self):
+        algorithm = self._algorithm({"fixed_denoising_steps": 1, "seed": 7})
+        algorithm._generator = torch.Generator().manual_seed(7)
+        graph_key = ("existing",)
+        algorithm._sampler_graph_entries = {graph_key: object()}
+        algorithm._sampler_graph_key = MagicMock(return_value=graph_key)
+        algorithm._should_use_sampler_graph = MagicMock(return_value=True)
+        algorithm._run_sampler_graph = MagicMock(
+            side_effect=RuntimeError("replay failed")
+        )
+        logits = torch.zeros((4, 4), dtype=torch.float32)
+        forward_batch = SimpleNamespace(
+            dllm_is_encoder=False,
+            dllm_self_conditioning_logits=None,
+            batch_size=2,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+        )
+        output = SimpleNamespace(
+            logits_output=SimpleNamespace(full_logits=logits),
+            can_run_graph=True,
+        )
+        model_runner = SimpleNamespace(
+            forward=lambda _forward_batch, pp_proxy_tensors=None: output
+        )
+
+        with (
+            patch(
+                "sglang.srt.dllm.algorithm.gemma4_renoise.get_tp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "refusing unsafe rank-local eager fallback"
+            ),
+        ):
+            algorithm.run(model_runner, forward_batch)
 
 
 class TestDllmFiaV2GraphUpdatePlan(unittest.TestCase):
