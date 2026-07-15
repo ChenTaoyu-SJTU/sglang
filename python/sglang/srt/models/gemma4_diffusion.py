@@ -43,8 +43,11 @@ from transformers import PreTrainedModel
 
 from sglang.srt.distributed import (
     get_pp_group,
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.layernorm import Gemma4RMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -80,6 +83,7 @@ from sglang.srt.models.gemma4_mm import (
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.utils import add_prefix, make_layers
+from sglang.srt.utils.common import is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +360,19 @@ class DiffusionGemmaModel(nn.Module):
             text_config.pad_token_id,
             embed_scale=text_config.hidden_size**0.5,
         )
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.enable_tp_self_conditioning = (
+            is_npu()
+            and self.tp_size > 1
+            and envs.SGLANG_NPU_TP_SELF_CONDITIONING.get()
+        )
+        self.self_conditioning_vocab_start = (
+            text_config.vocab_size * self.tp_rank // self.tp_size
+        )
+        self.self_conditioning_vocab_end = (
+            text_config.vocab_size * (self.tp_rank + 1) // self.tp_size
+        )
         self.self_conditioning = DiffusionGemmaSelfConditioning(
             text_config,
             quant_config=quant_config,
@@ -390,13 +407,25 @@ class DiffusionGemmaModel(nn.Module):
             if sc_logits is not None:
                 # Match HF: compute self-conditioning probabilities in fp32, then
                 # cast to the bf16 embedding dtype for the embedding matmul.
-                probs = sc_logits.softmax(dim=-1, dtype=torch.float32).to(
-                    self.embed_tokens.weight.dtype
-                )
-                soft = (
-                    torch.matmul(probs, self.embed_tokens.weight)
-                    * self.embed_tokens.embed_scale
-                )
+                probs_fp32 = sc_logits.softmax(dim=-1, dtype=torch.float32)
+                if self.enable_tp_self_conditioning:
+                    start = self.self_conditioning_vocab_start
+                    end = self.self_conditioning_vocab_end
+                    local_probs = (
+                        probs_fp32[..., start:end]
+                        .to(self.embed_tokens.weight.dtype)
+                        .contiguous()
+                    )
+                    local_weight = self.embed_tokens.weight[start:end]
+                    soft = torch.matmul(local_probs, local_weight)
+                    soft = tensor_model_parallel_all_reduce(soft)
+                    soft = soft * self.embed_tokens.embed_scale
+                else:
+                    probs = probs_fp32.to(self.embed_tokens.weight.dtype)
+                    soft = (
+                        torch.matmul(probs, self.embed_tokens.weight)
+                        * self.embed_tokens.embed_scale
+                    )
             else:
                 soft = torch.zeros_like(hidden_states)
             hidden_states = self.self_conditioning(hidden_states, soft)
