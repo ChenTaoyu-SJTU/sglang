@@ -204,7 +204,6 @@ class Gemma4MoE(nn.Module):
         config: Gemma4TextConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
-        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -265,7 +264,7 @@ class Gemma4MoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("experts", prefix),
             activation=config.hidden_activation,
-            reduce_results=reduce_results,
+            reduce_results=True,
         )
 
     def forward(

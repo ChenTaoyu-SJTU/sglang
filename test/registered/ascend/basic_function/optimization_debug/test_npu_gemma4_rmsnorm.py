@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from sglang.srt.layers.layernorm import Gemma4RMSNorm, RMSNorm
+from sglang.srt.layers.layernorm import Gemma4RMSNorm
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=20, suite="stage-b-test-2-npu-a2", nightly=False)
@@ -109,53 +109,6 @@ class TestNpuGemma4RMSNorm(unittest.TestCase):
         torch.npu.synchronize()
         expected = self._reference(static_x, module.weight, module.eps)
         torch.testing.assert_close(static_output, expected, rtol=2e-2, atol=2e-2)
-
-
-class TestNpuRMSNormResidualFusion(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        torch.npu.set_device(0)
-
-    @staticmethod
-    def _module(dim: int) -> RMSNorm:
-        module = RMSNorm(dim, eps=1e-6).to(device="npu", dtype=torch.bfloat16)
-        module.weight.data.uniform_(0.5, 1.5)
-        return module
-
-    def test_attention_residual_and_prefeedforward_norm(self):
-        dim = 2816
-        post_attention_norm = self._module(dim)
-        pre_feedforward_norm = self._module(dim)
-        attention_output = torch.randn(
-            (16, dim), device="npu", dtype=torch.bfloat16
-        )
-        residual = torch.randn((16, dim), device="npu", dtype=torch.bfloat16)
-
-        post_attention = post_attention_norm(attention_output)
-        expected_residual = residual + post_attention
-        expected_dense_input = pre_feedforward_norm(expected_residual)
-        actual_dense_input, actual_residual = pre_feedforward_norm(
-            post_attention, residual
-        )
-
-        torch.testing.assert_close(
-            actual_residual, expected_residual, rtol=2e-2, atol=2e-2
-        )
-        torch.testing.assert_close(
-            actual_dense_input, expected_dense_input, rtol=2e-2, atol=2e-2
-        )
-
-    def test_parallel_branch_add_and_postfeedforward_norm(self):
-        dim = 2816
-        post_feedforward_norm = self._module(dim)
-        dense = torch.randn((16, dim), device="npu", dtype=torch.bfloat16)
-        moe = torch.randn((16, dim), device="npu", dtype=torch.bfloat16)
-
-        expected = post_feedforward_norm(dense + moe)
-        actual, actual_sum = post_feedforward_norm(dense, moe)
-
-        torch.testing.assert_close(actual_sum, dense + moe, rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

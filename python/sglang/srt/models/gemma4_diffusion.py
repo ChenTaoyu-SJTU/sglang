@@ -75,7 +75,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.server_args import get_global_server_args
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
 from sglang.srt.models.gemma4_causal import Gemma4MoE, Gemma4Router
 from sglang.srt.models.gemma4_mm import (
@@ -277,15 +276,6 @@ class DiffusionGemmaDecoderLayer(nn.Module):
             if is_full
             else getattr(config, "swa_num_key_value_heads", config.num_key_value_heads)
         )
-        self.coalesce_branch_allreduce = (
-            is_npu()
-            and get_tensor_model_parallel_world_size() > 1
-            and get_global_server_args().ep_size == 1
-            and envs.SGLANG_NPU_COALESCE_DG_BRANCH_ALLREDUCE.get()
-        )
-        self.fuse_add_rmsnorm = (
-            is_npu() and envs.SGLANG_NPU_FUSE_DG_ADD_RMSNORM.get()
-        )
 
         self.self_attn = DiffusionGemmaAttention(
             layer_id=layer_id,
@@ -301,7 +291,6 @@ class DiffusionGemmaDecoderLayer(nn.Module):
             hidden_activation=config.hidden_activation,
             quant_config=quant_config,
             prefix=add_prefix("mlp", prefix),
-            reduce_results=not self.coalesce_branch_allreduce,
         )
         self.router = Gemma4Router(
             config, quant_config=quant_config, prefix=add_prefix("router", prefix)
@@ -312,7 +301,6 @@ class DiffusionGemmaDecoderLayer(nn.Module):
             config=config,
             quant_config=quant_config,
             prefix=add_prefix("moe", prefix),
-            reduce_results=not self.coalesce_branch_allreduce,
         )
 
         eps = config.rms_norm_eps
@@ -333,36 +321,20 @@ class DiffusionGemmaDecoderLayer(nn.Module):
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions, hidden_states, forward_batch)
         hidden_states = self.post_attention_layernorm(hidden_states)
-        if self.fuse_add_rmsnorm:
-            dense_in, residual = self.pre_feedforward_layernorm(
-                hidden_states, residual
-            )
-        else:
-            hidden_states = residual + hidden_states
-            residual = hidden_states
-            dense_in = self.pre_feedforward_layernorm(residual)
+        hidden_states = residual + hidden_states
 
-        h1 = self.mlp(dense_in)
+        residual = hidden_states
+        h1 = self.post_feedforward_layernorm_1(
+            self.mlp(self.pre_feedforward_layernorm(residual))
+        )
         # MoE branch: the router gates on the RAW residual (the router's input
         # norm is with_scale=False, so ln2's learned per-channel weights would
         # change the routed direction). Experts still get the ln2-normed input.
         moe_in = self.pre_feedforward_layernorm_2(residual)
         router_logits = self.router(residual)
-        h2 = self.moe(moe_in, router_logits)
+        h2 = self.post_feedforward_layernorm_2(self.moe(moe_in, router_logits))
 
-        if self.coalesce_branch_allreduce:
-            num_tokens = h1.shape[0]
-            branches = torch.cat((h1, h2), dim=0)
-            branches = tensor_model_parallel_all_reduce(branches)
-            h1, h2 = branches.split(num_tokens, dim=0)
-
-        h1 = self.post_feedforward_layernorm_1(h1)
-        h2 = self.post_feedforward_layernorm_2(h2)
-
-        if self.fuse_add_rmsnorm:
-            hidden_states, _ = self.post_feedforward_layernorm(h1, h2)
-        else:
-            hidden_states = self.post_feedforward_layernorm(h1 + h2)
+        hidden_states = self.post_feedforward_layernorm(h1 + h2)
         hidden_states = residual + hidden_states
 
         scalar = (
