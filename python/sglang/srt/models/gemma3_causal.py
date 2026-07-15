@@ -79,6 +79,7 @@ class Gemma3MLP(nn.Module):
         hidden_activation: str,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -94,6 +95,7 @@ class Gemma3MLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("down_proj", prefix),
+            reduce_results=reduce_results,
         )
         if hidden_activation != "gelu_pytorch_tanh":
             raise ValueError(
