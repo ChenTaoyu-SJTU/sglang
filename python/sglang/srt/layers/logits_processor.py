@@ -35,7 +35,10 @@ from sglang.srt.layers.dp_attention import (
     get_dp_dtype,
     get_dp_hidden_size,
 )
-from sglang.srt.layers.triton_ops.softcap import softcap_inplace_logits as fused_softcap
+from sglang.srt.layers.triton_ops.softcap import (
+    softcap_inplace_logits as fused_softcap,
+    softcap_out_npu,
+)
 from sglang.srt.layers.utils.logprob import (
     InputLogprobsResult,
     get_token_ids_logprobs_chunk,
@@ -292,6 +295,9 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        self.enable_npu_fused_softcap = (
+            _is_npu and envs.SGLANG_NPU_FUSED_SOFTCAP.get()
+        )
 
         self.return_full_logits = return_full_logits
         self.enable_mis = get_global_server_args().enable_mis
@@ -859,15 +865,26 @@ class LogitsProcessor(nn.Module):
             logits, local_hidden_states, logits_metadata
         )
 
-        logits = self._copy_logits_to_buffer(logits, logits_metadata)
-
-        if self.final_logit_softcapping:
-            if not _is_npu:
-                fused_softcap(logits, self.final_logit_softcapping)
-            else:
-                logits = self.final_logit_softcapping * torch.tanh(
-                    logits / self.final_logit_softcapping
-                )
+        vocab_logits = logits[:, : self.vocab_size]
+        if (
+            self.final_logit_softcapping
+            and self.enable_npu_fused_softcap
+            and vocab_logits.is_contiguous()
+        ):
+            logits = softcap_out_npu(
+                vocab_logits,
+                self.final_logit_softcapping,
+                logits_metadata.next_token_logits_buffer,
+            )
+        else:
+            logits = self._copy_logits_to_buffer(logits, logits_metadata)
+            if self.final_logit_softcapping:
+                if not _is_npu:
+                    fused_softcap(logits, self.final_logit_softcapping)
+                else:
+                    logits = self.final_logit_softcapping * torch.tanh(
+                        logits / self.final_logit_softcapping
+                    )
 
         return logits
 
