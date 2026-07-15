@@ -919,6 +919,18 @@ class Gemma4RMSNorm(MultiPlatformOp):
             out = out.reshape(original_shape)
         return out
 
+    def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        if x.numel() == 0:
+            return x
+        if self.with_scale and self.scale_shift != 0.0:
+            return self.forward_native(x)
+
+        # Gemma4Router folds its scale into the nominally scale-free buffer.
+        # Match the CUDA path by always passing that buffer to standard
+        # RMSNorm. npu_rms_norm accepts the non-contiguous Q/K/V views produced
+        # by the fused projection, so avoid a materializing contiguous copy.
+        return torch_npu.npu_rms_norm(x, self.weight.data, self.eps)[0]
+
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x
